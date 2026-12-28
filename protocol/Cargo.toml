@@ -1,0 +1,12 @@
+[package]
+name = "thorn-idc-protocol"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Messages between the Thorn panel and its IDC agents"
+
+[dependencies]
+serde = { version = "1", features = ["derive"] }
+
+[dev-dependencies]
+serde_json = "1"

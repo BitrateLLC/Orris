@@ -1,0 +1,29 @@
+[Unit]
+Description=Orris, the Thorn agent for Proxmox VE
+After=network-online.target pveproxy.service
+Wants=network-online.target
+
+[Service]
+ExecStart=/usr/local/bin/orris
+EnvironmentFile=/etc/orris.env
+# The authority that signed the certificate of the local API. Only root may read the original.
+LoadCredential=pve-ca.pem:/etc/pve/pve-root-ca.pem
+Environment=PVE_CA_FILE=%d/pve-ca.pem
+Restart=always
+RestartSec=5
+
+DynamicUser=yes
+StateDirectory=orris
+StateDirectoryMode=0700
+UMask=0077
+ProtectHome=yes
+PrivateDevices=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectControlGroups=yes
+RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX
+CapabilityBoundingSet=
+SystemCallFilter=@system-service
+
+[Install]
+WantedBy=multi-user.target
