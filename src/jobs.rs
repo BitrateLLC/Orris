@@ -3,14 +3,20 @@
 //! A job may start over after the agent was interrupted anywhere in it, so every action
 //! first looks at what is there and only does what is missing.
 
+mod backups;
+mod firewall;
+mod rescue;
+
+pub use backups::takes_backups;
+
 use percent_encoding::{NON_ALPHANUMERIC, utf8_percent_encode};
 use reqwest::Method;
 use serde_json::{Value, json};
 use std::collections::HashSet;
 use std::time::Duration;
 use thorn_idc_protocol::{
-    Action, Cidr, CreateSpec, ErrorCode, Job, JobError, JobResult, Machine, Network, ResizeSpec,
-    Secret, Snapshot, Step,
+    Action, Cidr, CreateSpec, ErrorCode, Job, JobError, JobResult, Limits, Machine, Network,
+    ResizeSpec, Secret, Snapshot, Step,
 };
 
 use crate::guest::{self, Mark};
@@ -21,14 +27,16 @@ use crate::pve::{Params, Pve, Result, fail, number, segment, truthy};
 const IP_FILTER: &str = "ipfilter-net0";
 const SHUTDOWN_SECS: u32 = 60;
 /// Settings that a snapshot must not bring back: they belong to what the customer pays for.
-const NOT_ROLLED_BACK: [&str; 13] = [
+const NOT_ROLLED_BACK: [&str; 15] = [
     "name",
+    "hostname",
     "description",
     "tags",
     "onboot",
     "cores",
     "sockets",
     "memory",
+    "swap",
     "balloon",
     "net0",
     "ipconfig0",
@@ -49,12 +57,23 @@ pub struct Guest {
     node: String,
     /// Path of the machine in the API.
     pub path: String,
+    pub container: bool,
     config: Value,
 }
 
-struct Template {
-    node: String,
-    vmid: u32,
+impl Guest {
+    /// The disk it starts from: its name, the setting, and its size in GiB.
+    fn disk(&self) -> Option<(String, &str, u32)> {
+        let (key, gb) = guest::main_disk(&self.config)?;
+        let drive = self.config[&key].as_str()?;
+        Some((key, drive, gb))
+    }
+}
+
+/// What a new machine is made from.
+enum Template {
+    Machine { node: String, vmid: u32 },
+    Container,
 }
 
 impl Run<'_> {
@@ -77,6 +96,17 @@ impl Run<'_> {
         }
 
         let guest = self.owned().await?;
+        let whole = matches!(
+            self.job.action,
+            Action::CreateSnapshot { .. }
+                | Action::RollbackSnapshot { .. }
+                | Action::CreateBackup { .. }
+                | Action::RestoreBackup { .. }
+                | Action::Migrate { .. }
+        );
+        if whole && guest::in_rescue(&guest.config) {
+            return invalid("the machine runs its rescue system; end that first");
+        }
         let mut result = JobResult::default();
         match &self.job.action {
             Action::Create(_) | Action::Reinstall(_) | Action::Destroy => unreachable!(),
@@ -97,9 +127,9 @@ impl Run<'_> {
             Action::Resize(spec) => self.resize(&guest, spec).await?,
             Action::SetNetwork(net) => {
                 check_network(net)?;
-                let mut params = guest::cloud_network(net);
-                params.push(("net0", guest::nic(&guest.config, net)));
-                let differs = guest::cloud_network_differs(&guest.config, net);
+                let params = network_params(&guest, net);
+                // What a container needs for it takes effect at once, or shows as pending.
+                let differs = !guest.container && guest::cloud_network_differs(&guest.config, net);
                 result.reboot_required = differs && self.is_running(&guest).await?;
                 // First allow the new addresses, then use them, then drop the old ones.
                 self.allow_addresses(&guest, net, false).await?;
@@ -109,6 +139,22 @@ impl Run<'_> {
             Action::SetPassword { password } => {
                 result.reboot_required = !self.set_password(&guest, password).await?;
             }
+            Action::SetLimits(limits) => self.set_limits(limits).await?,
+            Action::SetFirewall(firewall) => self.set_firewall(&guest, firewall).await?,
+            Action::CreateBackup { storage, keep } => {
+                let backups = self.create_backup(&guest, storage, *keep, done_before);
+                result.backups = Some(backups.await?);
+            }
+            Action::RestoreBackup { id } => {
+                self.restore_backup(&guest, id, memo, done_before).await?;
+                result.snapshots = self.snapshots(&self.owned().await?).await?;
+            }
+            Action::DeleteBackup { id } => {
+                result.backups = Some(self.delete_backup(&guest, id).await?);
+            }
+            Action::StartRescue { iso } => self.start_rescue(&guest, iso).await?,
+            Action::EndRescue => self.end_rescue(&guest).await?,
+            Action::Migrate { node } => self.migrate(&guest, node).await?,
             Action::ListSnapshots => result.snapshots = self.snapshots(&guest).await?,
             Action::CreateSnapshot { name, description } => {
                 check_snapshot_name(name)?;
@@ -227,29 +273,27 @@ impl Run<'_> {
     }
 
     async fn template(&self, spec: &CreateSpec) -> Result<Template> {
+        if spec.container {
+            return self.container_template(spec).await;
+        }
         let list = self.pve.get("/cluster/resources?type=vm").await?;
-        let mut found: Vec<Template> = list
+        let mut found: Vec<(String, u32)> = list
             .as_array()
             .into_iter()
             .flatten()
             .filter(|r| {
                 truthy(&r["template"]) && r["type"] == "qemu" && r["name"] == *spec.template
             })
-            .filter_map(|r| {
-                Some(Template {
-                    node: r["node"].as_str()?.to_string(),
-                    vmid: number(&r["vmid"])? as u32,
-                })
-            })
+            .filter_map(|r| Some((r["node"].as_str()?.to_string(), number(&r["vmid"])? as u32)))
             .collect();
-        found.sort_by_key(|t| (t.node != spec.node, t.vmid));
-        let Some(template) = found.into_iter().next() else {
+        found.sort_by_key(|(node, vmid)| (*node != spec.node, *vmid));
+        let Some((node, vmid)) = found.into_iter().next() else {
             return fail(
                 ErrorCode::NotFound,
                 format!("there is no template '{}'", spec.template),
             );
         };
-        let path = machine_path(&template.node, template.vmid);
+        let path = machine_path(&node, vmid, false);
         let config = self.pve.get(&format!("{path}/config")).await?;
         if !guest::has_cloud_init(&config) {
             return fail(
@@ -258,7 +302,7 @@ impl Run<'_> {
             );
         }
         match guest::main_disk(&config) {
-            Some((_, gb)) if gb <= spec.disk_gb => Ok(template),
+            Some((_, gb)) if gb <= spec.disk_gb => Ok(Template::Machine { node, vmid }),
             Some((_, gb)) => fail(
                 ErrorCode::Invalid,
                 format!("the template '{}' needs a disk of {gb} GB", spec.template),
@@ -270,8 +314,63 @@ impl Run<'_> {
         }
     }
 
+    /// The archive must be there, on a storage this node can read.
+    async fn container_template(&self, spec: &CreateSpec) -> Result<Template> {
+        let storage = spec.template.split(':').next().unwrap_or_default();
+        let path = format!(
+            "/nodes/{}/storage/{}/content?content=vztmpl",
+            segment(&spec.node),
+            segment(storage)
+        );
+        let list = self.pve.get(&path).await?;
+        if items(&list).any(|f| f["volid"] == *spec.template) {
+            return Ok(Template::Container);
+        }
+        fail(
+            ErrorCode::NotFound,
+            format!("there is no template '{}' on {}", spec.template, spec.node),
+        )
+    }
+
+    async fn create_container(&self, spec: &CreateSpec) -> Result<()> {
+        let job = self.job;
+        let storage = spec.storage.as_deref().unwrap_or_default();
+        let mut params = vec![
+            ("vmid", job.vmid.to_string()),
+            ("ostemplate", spec.template.clone()),
+            ("hostname", spec.name.clone()),
+            ("cores", spec.cores.to_string()),
+            ("memory", spec.memory_mb.to_string()),
+            ("swap", "0".into()),
+            ("rootfs", format!("{storage}:{}", spec.disk_gb)),
+            ("net0", guest::container_nic(&Value::Null, &spec.network)),
+            // Customers are root in there, so that must not be root out here.
+            ("unprivileged", "1".into()),
+            ("features", "nesting=1".into()),
+            ("onboot", "1".into()),
+            ("tags", guest::retag(&Value::Null, false)),
+            (
+                "description",
+                guest::describe(&Value::Null, &job.instance, Some(&job.id)),
+            ),
+        ];
+        let servers = guest::cloud_network(&spec.network).swap_remove(1);
+        params.extend((!servers.1.is_empty()).then_some(servers));
+        if let Some(password) = &spec.login.password {
+            params.push(("password", password.0.clone()));
+        }
+        if !spec.login.ssh_keys.is_empty() {
+            params.push(("ssh-public-keys", spec.login.ssh_keys.join("\n")));
+        }
+        let path = format!("/nodes/{}/lxc", segment(&spec.node));
+        self.change(Method::POST, &path, params).await
+    }
+
     async fn copy(&self, template: &Template, spec: &CreateSpec) -> Result<()> {
         self.step(Step::Cloning);
+        let Template::Machine { node, vmid } = template else {
+            return self.create_container(spec).await;
+        };
         let job = self.job;
         let mut params = vec![
             ("newid", job.vmid.to_string()),
@@ -283,13 +382,13 @@ impl Run<'_> {
                 guest::describe(&Value::Null, &job.instance, Some(&job.id)),
             ),
         ];
-        if template.node != spec.node {
+        if *node != spec.node {
             params.push(("target", spec.node.clone()));
         }
         if let Some(storage) = &spec.storage {
             params.push(("storage", storage.clone()));
         }
-        let path = format!("{}/clone", machine_path(&template.node, template.vmid));
+        let path = format!("{}/clone", machine_path(node, *vmid, false));
         self.change(Method::POST, &path, params).await
     }
 
@@ -297,6 +396,17 @@ impl Run<'_> {
         let Some(guest) = self.find().await? else {
             return fail(ErrorCode::NotFound, "the copied machine is gone");
         };
+        if !guest.container {
+            self.set_up_machine(&guest, spec).await?;
+        }
+        if spec.limits != Limits::default() {
+            self.set_limits(&spec.limits).await?;
+        }
+        self.allow_addresses(&guest, &spec.network, true).await?;
+        self.set_firewall(&guest, &spec.firewall).await
+    }
+
+    async fn set_up_machine(&self, guest: &Guest, spec: &CreateSpec) -> Result<()> {
         let mut params = vec![
             ("name", spec.name.clone()),
             ("sockets", "1".into()),
@@ -321,20 +431,26 @@ impl Run<'_> {
             let keys = utf8_percent_encode(&keys, NON_ALPHANUMERIC).to_string();
             params.push(("sshkeys", keys));
         }
-        self.configure(&guest, params).await?;
-        self.grow_disk(&guest, spec.disk_gb).await?;
-        self.allow_addresses(&guest, &spec.network, true).await
+        self.configure(guest, params).await?;
+        self.grow_disk(guest, spec.disk_gb).await
     }
 
     async fn destroy(&self) -> Result<JobResult> {
+        let mut result = JobResult::default();
         if let Some(guest) = self.find().await? {
             if Mark::of(&guest.config).instance.as_deref() != Some(&self.job.instance) {
                 return not_managed(self.job.vmid);
             }
             self.wait_unlocked(&guest).await?;
+            // While the machine exists; afterwards nobody has a right to them.
+            for backup in self.backups(&guest).await? {
+                if let Err(err) = self.delete_backup(&guest, &backup.id).await {
+                    result.warning = Some(format!("the backup {} is left: {err}", backup.id));
+                }
+            }
             self.delete(&guest).await?;
         }
-        Ok(JobResult::default())
+        Ok(result)
     }
 
     async fn delete(&self, guest: &Guest) -> Result<()> {
@@ -381,6 +497,10 @@ impl Run<'_> {
         if guest::is_suspended(&guest.config) || !self.is_running(guest).await? {
             return self.start(guest).await;
         }
+        if guest.container && how == "reset" {
+            self.stop(guest).await?;
+            return self.start(guest).await;
+        }
         self.power(guest, how, vec![]).await
     }
 
@@ -422,7 +542,8 @@ impl Run<'_> {
         }
         let mut params = Params::new();
         if let Some(cores) = spec.cores {
-            params.extend([("sockets", "1".into()), ("cores", cores.to_string())]);
+            params.push(("cores", cores.to_string()));
+            params.extend((!guest.container).then(|| ("sockets", "1".into())));
         }
         if let Some(memory) = spec.memory_mb {
             params.push(("memory", memory.to_string()));
@@ -460,6 +581,12 @@ impl Run<'_> {
 
     /// True if the new password works at once, false if only after the next start.
     async fn set_password(&self, guest: &Guest, password: &Secret) -> Result<bool> {
+        if guest.container {
+            return fail(
+                ErrorCode::Unsupported,
+                "Proxmox VE cannot change the password of a container",
+            );
+        }
         self.configure(guest, vec![("cipassword", password.0.clone())])
             .await?;
         if !self.is_running(guest).await? {
@@ -529,9 +656,6 @@ impl Run<'_> {
             ("enable", "1".into()),
             ("ipfilter", "1".into()),
             ("macfilter", "1".into()),
-            // The rest of the traffic is the customer's own business.
-            ("policy_in", "ACCEPT".into()),
-            ("policy_out", "ACCEPT".into()),
         ];
         self.change(
             Method::PUT,
@@ -582,9 +706,17 @@ impl Run<'_> {
             let path = format!("{}/snapshot/{}/rollback", guest.path, segment(name));
             self.change(Method::POST, &path, vec![]).await?;
         }
+        self.bring_back(&before).await
+    }
 
-        // A snapshot also holds the settings of its time: keep the size, addresses and owner.
-        let after = self.pve.get(&format!("{}/config", guest.path)).await?;
+    /// A snapshot or backup also holds the settings of its time: keep the size, addresses and
+    /// owner. Then goes on running if it did.
+    async fn bring_back(&self, before: &Value) -> Result<()> {
+        let Some(guest) = self.find().await? else {
+            return fail(ErrorCode::NotFound, "this machine does not exist");
+        };
+        let after = &guest.config;
+        let disk = guest::main_disk(after).map(|(key, _)| key);
         let mut params = Params::new();
         let mut gone = Vec::new();
         for key in NOT_ROLLED_BACK {
@@ -601,11 +733,17 @@ impl Run<'_> {
         if !gone.is_empty() {
             params.push(("delete", gone.join(",")));
         }
+        if let Some(key) = &disk
+            && let (Some(old), Some(new)) = (before["config"][key].as_str(), after[key].as_str())
+        {
+            let limited = guest::limit_disk_like(new, old);
+            params.extend((limited != new).then_some((key.as_str(), limited)));
+        }
         if !params.is_empty() {
-            self.configure(guest, params).await?;
+            self.configure(&guest, params).await?;
         }
         if let Some((_, gb)) = guest::main_disk(&before["config"])
-            && guest::main_disk(&after).is_some_and(|(_, now)| now < gb)
+            && guest::main_disk(after).is_some_and(|(_, now)| now < gb)
         {
             self.grow_disk(&self.owned().await?, gb).await?;
         }
@@ -624,6 +762,17 @@ impl Run<'_> {
     /// The machine of this instance, ready to work on.
     async fn owned(&self) -> Result<Guest> {
         owned(self.pve, &self.job.instance, self.job.vmid).await
+    }
+
+    /// The same, also while it is being built.
+    async fn owned_or_new(&self) -> Result<Guest> {
+        let Some(guest) = self.find().await? else {
+            return fail(ErrorCode::NotFound, "this machine does not exist");
+        };
+        if Mark::of(&guest.config).instance.as_deref() != Some(&self.job.instance) {
+            return not_managed(self.job.vmid);
+        }
+        Ok(guest)
     }
 
     async fn wait_unlocked(&self, guest: &Guest) -> Result<()> {
@@ -657,6 +806,7 @@ impl Run<'_> {
             memory_mb: guest::memory_mb(&guest.config),
             disk_gb: guest::main_disk(&guest.config).map_or(0, |(_, gb)| gb),
             mac: guest::mac(&guest.config),
+            rescue: guest::in_rescue(&guest.config),
         })
     }
 
@@ -672,7 +822,13 @@ impl Run<'_> {
         if !empty.is_empty() {
             params.push(("delete", empty.join(",")));
         }
-        self.change(Method::POST, &format!("{}/config", guest.path), params)
+        // Containers are changed at once, machines by a task.
+        let method = if guest.container {
+            Method::PUT
+        } else {
+            Method::POST
+        };
+        self.change(method, &format!("{}/config", guest.path), params)
             .await
     }
 
@@ -692,16 +848,22 @@ async fn find(pve: &Pve, vmid: u32) -> Result<Option<Guest>> {
     let Some(entry) = entry else {
         return Ok(None);
     };
-    if entry["type"] != "qemu" || truthy(&entry["template"]) {
+    if truthy(&entry["template"]) {
         return fail(
             ErrorCode::IdTaken,
-            format!("the id {vmid} is taken by a template or container"),
+            format!("the id {vmid} is taken by a template"),
         );
     }
+    let container = entry["type"] == "lxc";
     let node = entry["node"].as_str().unwrap_or_default().to_string();
-    let path = machine_path(&node, vmid);
+    let path = machine_path(&node, vmid, container);
     let config = pve.get(&format!("{path}/config")).await?;
-    Ok(Some(Guest { node, path, config }))
+    Ok(Some(Guest {
+        node,
+        path,
+        container,
+        config,
+    }))
 }
 
 /// The machine of this instance, if it is one of ours and complete.
@@ -726,8 +888,21 @@ pub fn items(list: &Value) -> impl Iterator<Item = &Value> {
     list.as_array().into_iter().flatten()
 }
 
-fn machine_path(node: &str, vmid: u32) -> String {
-    format!("/nodes/{}/qemu/{vmid}", segment(node))
+fn machine_path(node: &str, vmid: u32, container: bool) -> String {
+    let kind = if container { "lxc" } else { "qemu" };
+    format!("/nodes/{}/{kind}/{vmid}", segment(node))
+}
+
+/// What to set for this network.
+fn network_params(guest: &Guest, net: &Network) -> Params<'static> {
+    let mut params = guest::cloud_network(net);
+    if guest.container {
+        params.remove(0);
+        params.push(("net0", guest::container_nic(&guest.config, net)));
+    } else {
+        params.push(("net0", guest::nic(&guest.config, net)));
+    }
+    params
 }
 
 fn suspended<T>() -> Result<T> {
@@ -778,6 +953,14 @@ fn check_spec(spec: &CreateSpec) -> Result<()> {
     if spec.login.ssh_keys.iter().any(|k| k.contains(['\n', '\r'])) {
         return invalid("an SSH key has one line");
     }
+    if spec.container && spec.storage.as_deref().unwrap_or_default().is_empty() {
+        return invalid("a container needs a storage for its disk");
+    }
+    firewall::check_limits(&spec.limits)?;
+    spec.firewall
+        .rules
+        .iter()
+        .try_for_each(firewall::check_rule)?;
     check_network(&spec.network)
 }
 

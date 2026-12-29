@@ -2,9 +2,10 @@
 members = ["protocol"]
 
 [workspace.package]
+# 只用于本地编译；发布的版本号取自标签
 version = "0.1.0"
 edition = "2024"
-license = "GPL-3.0-or-later"
+license = "GPL-3.0-only"
 
 [package]
 name = "orris"

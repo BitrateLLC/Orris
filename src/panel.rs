@@ -17,6 +17,7 @@ use crate::config::Config;
 use crate::pve::{Pve, truthy};
 use crate::questions;
 use crate::socket::{self, Failure, Refused};
+use crate::upgrade;
 use crate::worker::Worker;
 
 const SEND_LIMIT: Duration = Duration::from_secs(20);
@@ -72,7 +73,7 @@ async fn connect_and_serve(
         Ok(timeout(SEND_LIMIT, tx.send(frame)).await??)
     };
 
-    send(text(&hello(worker).await)).await?;
+    send(text(&hello(config, worker).await)).await?;
     usage.mark_changed();
     let mut sent_inventory = None;
     let mut news = worker.journal.watch();
@@ -91,7 +92,7 @@ async fn connect_and_serve(
                     Message::Text(message) => {
                         if let Ok(PanelMessage::Ask(ask)) = serde_json::from_str(&message) {
                             questions::take(ask, config, worker, &answer);
-                        } else if let Some(refusal) = receive(worker, &message) {
+                        } else if let Some(refusal) = receive(config, worker, &message) {
                             send(text(&refusal)).await?;
                         }
                     }
@@ -131,22 +132,23 @@ fn text(message: &AgentMessage) -> Message {
     Message::text(serde_json::to_string(message).expect("messages are plain data"))
 }
 
-async fn hello(worker: &Worker) -> AgentMessage {
+async fn hello(config: &Config, worker: &Worker) -> AgentMessage {
     let pve: &Pve = &worker.pve;
     let version = pve.get("/version").await.ok();
     let firewall = pve.get("/cluster/firewall/options").await.ok();
     let unfinished = worker.journal.unfinished();
     AgentMessage::Hello(Hello {
         protocol: PROTOCOL_VERSION,
-        agent_version: env!("CARGO_PKG_VERSION").into(),
+        agent_version: crate::VERSION.into(),
         pve_version: version.and_then(|v| Some(v["version"].as_str()?.to_string())),
         firewall_enabled: firewall.map(|f| truthy(&f["enable"])),
         unfinished_jobs: unfinished.into_iter().map(|j| j.id).collect(),
+        features: upgrade::features(config),
     })
 }
 
 /// Handles a message. The answer is only for a job that was refused right away.
-fn receive(worker: &Arc<Worker>, message: &str) -> Option<AgentMessage> {
+fn receive(config: &Config, worker: &Arc<Worker>, message: &str) -> Option<AgentMessage> {
     let value: Value = serde_json::from_str(message).unwrap_or_default();
     let id = value["id"].as_str().unwrap_or_default().to_string();
     let is_job = value["type"] == "job";
@@ -157,6 +159,10 @@ fn receive(worker: &Arc<Worker>, message: &str) -> Option<AgentMessage> {
         }
         Ok(PanelMessage::Job(job)) => worker.submit(*job).err()?,
         Ok(PanelMessage::Ask(_)) => return None,
+        Ok(PanelMessage::Upgrade { version }) => {
+            upgrade::request(config, &version);
+            return None;
+        }
         Err(err) if is_job => JobError {
             code: ErrorCode::Unsupported,
             message: format!("this agent does not understand the job: {err}"),

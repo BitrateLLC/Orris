@@ -312,6 +312,12 @@ async fn reports_offers_and_traffic() {
     assert_eq!(inventory.templates[0].disk_gb, 3);
     assert_eq!(inventory.storages.len(), 1);
     assert_eq!(inventory.bridges[0].name, "vmbr0");
+    let storage = inventory.templates[0].storage.as_deref();
+    assert_eq!(storage, Some("local-lvm"));
+    assert_eq!(inventory.backup_storages[0].name, "nas");
+    assert_eq!(inventory.isos[0].id, "local:iso/rescue.iso");
+    let containers = &inventory.container_templates;
+    assert_eq!(containers[0].id, "local:vztmpl/debian-12.tar.zst");
 
     succeeded(panel.run(&job("j1", 1001, Action::Create(spec()))).await);
     let used = |s: &Setup, uptime, netin, netout| {
@@ -388,4 +394,311 @@ async fn answers_who_waits_at_a_page() {
     panel.ask("../x", 1001, Question::Console).await;
     let error = panel.answer("../x").await.unwrap_err();
     assert_eq!(error.code, ErrorCode::Invalid);
+}
+
+fn rule(accept: bool, proto: Proto, ports: &str, source: &str) -> Rule {
+    Rule {
+        accept,
+        proto,
+        ports: (!ports.is_empty()).then(|| ports.into()),
+        source: (!source.is_empty()).then(|| source.parse().unwrap()),
+    }
+}
+
+#[tokio::test]
+async fn limits_and_firewall_follow_the_panel() {
+    let s = Setup::new().await;
+    let _agent = Agent::start(&s.config);
+    let mut panel = s.panel.accept().await;
+    let hello = panel.hello().await;
+    assert!(hello.features.iter().any(|f| f == UPGRADE));
+    let mut spec = spec();
+    spec.limits = Limits {
+        cpu: Some(0.5),
+        disk_iops: Some(500),
+        disk_mbps: None,
+    };
+    spec.firewall.block_smtp = true;
+    succeeded(panel.run(&job("j1", 1001, Action::Create(spec))).await);
+    {
+        let mut world = s.pve.world();
+        let vm = world.vms.get_mut(&1001).unwrap();
+        assert_eq!(vm.config["cpulimit"], "0.5");
+        let disk = vm.config["scsi0"].as_str().unwrap();
+        assert!(disk.ends_with("size=20G,iops_rd=500,iops_wr=500"), "{disk}");
+        assert_eq!(vm.rules.len(), 1);
+        assert_eq!(
+            (&vm.rules[0]["type"], &vm.rules[0]["dport"]),
+            (&json!("out"), &json!("25"))
+        );
+        assert_eq!(vm.firewall["policy_in"], "ACCEPT");
+        // Somebody adds a rule by hand.
+        let by_hand = json!({ "type": "in", "action": "DROP", "comment": "mine" });
+        vm.rules.push(by_hand.as_object().unwrap().clone());
+    }
+
+    let firewall = Firewall {
+        block_smtp: false,
+        closed: true,
+        rules: vec![
+            rule(false, Proto::Tcp, "22", "192.0.2.0/24"),
+            rule(true, Proto::Tcp, "22,80", ""),
+            rule(true, Proto::Icmp, "", ""),
+        ],
+    };
+    let set = |id| job(id, 1001, Action::SetFirewall(firewall.clone()));
+    for id in ["j2", "j3"] {
+        succeeded(panel.run(&set(id)).await);
+        let world = s.pve.world();
+        let vm = &world.vms[&1001];
+        let seen: Vec<_> = vm
+            .rules
+            .iter()
+            .map(|r| (r["action"].clone(), r.get("proto").cloned()))
+            .collect();
+        let of = |action: &str, proto: Option<&str>| (json!(action), proto.map(|p| json!(p)));
+        assert_eq!(
+            seen,
+            [
+                of("DROP", Some("tcp")),
+                of("ACCEPT", Some("tcp")),
+                of("ACCEPT", Some("icmp")),
+                of("ACCEPT", Some("ipv6-icmp")),
+                of("DROP", None),
+            ]
+        );
+        assert_eq!(vm.firewall["policy_in"], "DROP");
+    }
+    // A new address does not open it again.
+    let net = Action::SetNetwork(network("192.0.2.31/24"));
+    succeeded(panel.run(&job("j4", 1001, net)).await);
+    assert_eq!(s.pve.world().vms[&1001].firewall["policy_in"], "DROP");
+
+    let free = Action::SetLimits(Limits::default());
+    succeeded(panel.run(&job("j5", 1001, free)).await);
+    let config = s.pve.world().vms[&1001].config.clone();
+    assert!(!config.contains_key("cpulimit"));
+    assert!(!config["scsi0"].as_str().unwrap().contains("iops"));
+    let bad = Firewall {
+        rules: vec![rule(true, Proto::Tcp, "ssh", "")],
+        ..Firewall::default()
+    };
+    let state = panel.run(&job("j6", 1001, Action::SetFirewall(bad))).await;
+    assert_eq!(failed(state), ErrorCode::Invalid);
+}
+
+#[tokio::test]
+async fn backups_bring_the_disk_back_and_nothing_else() {
+    let s = Setup::new().await;
+    let _agent = Agent::start(&s.config);
+    let mut panel = s.panel.accept().await;
+    succeeded(panel.run(&job("j1", 1001, Action::Create(spec()))).await);
+    let foreign = s.pve.world().vms[&500].clone();
+    let foreign = (
+        "nas:backup/other.zst".to_string(),
+        "by hand".to_string(),
+        foreign,
+    );
+    s.pve.world().backups.push(foreign);
+
+    let backup = |id, keep| {
+        let storage = "nas".to_string();
+        job(id, 1001, Action::CreateBackup { storage, keep })
+    };
+    let one = succeeded(panel.run(&backup("j2", None)).await)
+        .backups
+        .unwrap();
+    assert_eq!((one.len(), one[0].bytes), (1, 7));
+    succeeded(panel.run(&backup("j3", Some(2))).await);
+    let two = succeeded(panel.run(&backup("j4", Some(2))).await)
+        .backups
+        .unwrap();
+    assert_eq!(two.len(), 2);
+    assert!(two.iter().all(|b| b.id != one[0].id));
+
+    let bigger = ResizeSpec {
+        cores: Some(8),
+        memory_mb: None,
+        disk_gb: Some(80),
+    };
+    succeeded(panel.run(&job("j5", 1001, Action::Resize(bigger))).await);
+    let limits = Limits {
+        disk_mbps: Some(50),
+        ..Limits::default()
+    };
+    succeeded(panel.run(&job("j6", 1001, Action::SetLimits(limits))).await);
+    let restore = |id, backup: &str| {
+        let backup = backup.to_string();
+        job(id, 1001, Action::RestoreBackup { id: backup })
+    };
+    let other = panel.run(&restore("j7", "nas:backup/other.zst")).await;
+    assert_eq!(failed(other), ErrorCode::NotFound);
+    let machine = succeeded(panel.run(&restore("j8", &two[0].id)).await).machine;
+    let machine = machine.unwrap();
+    assert!(machine.running);
+    assert_eq!((machine.cores, machine.disk_gb), (8, 80));
+    let disk = s.pve.world().vms[&1001].config["scsi0"].clone();
+    assert!(disk.as_str().unwrap().contains("mbps_rd=50"), "{disk}");
+
+    let delete = Action::DeleteBackup {
+        id: two[0].id.clone(),
+    };
+    let left = succeeded(panel.run(&job("j9", 1001, delete)).await).backups;
+    assert_eq!(left.unwrap().len(), 1);
+    // With the machine go its backups, but not those of others.
+    succeeded(panel.run(&job("j10", 1001, Action::Destroy)).await);
+    assert_eq!(s.pve.world().backups.len(), 1);
+}
+
+#[tokio::test]
+async fn a_rescue_ends_where_it_began() {
+    let s = Setup::new().await;
+    let _agent = Agent::start(&s.config);
+    let mut panel = s.panel.accept().await;
+    succeeded(panel.run(&job("j1", 1001, Action::Create(spec()))).await);
+    let before = s.pve.world().vms[&1001].config.clone();
+
+    let iso = "local:iso/rescue.iso".to_string();
+    let start = |id| job(id, 1001, Action::StartRescue { iso: iso.clone() });
+    for id in ["j2", "j3"] {
+        let machine = succeeded(panel.run(&start(id)).await).machine.unwrap();
+        assert!(machine.rescue && machine.running);
+        let config = s.pve.world().vms[&1001].config.clone();
+        assert_eq!(config["ide0"], "local:iso/rescue.iso,media=cdrom");
+        assert_eq!(config["boot"], "order=ide0");
+    }
+    panel
+        .report_where(|r| r.instances.iter().any(|i| i.rescue))
+        .await;
+    let snapshot = Action::CreateSnapshot {
+        name: "now".into(),
+        description: String::new(),
+    };
+    let state = panel.run(&job("j4", 1001, snapshot)).await;
+    assert_eq!(failed(state), ErrorCode::Invalid);
+
+    let machine = succeeded(panel.run(&job("j5", 1001, Action::EndRescue)).await).machine;
+    assert!(!machine.unwrap().rescue);
+    assert_eq!(s.pve.world().vms[&1001].config, before);
+    let iso = "local:iso/../../etc/passwd".to_string();
+    let state = panel
+        .run(&job("j6", 1001, Action::StartRescue { iso }))
+        .await;
+    assert_eq!(failed(state), ErrorCode::Invalid);
+}
+
+#[tokio::test]
+async fn moves_to_another_node() {
+    let s = Setup::new().await;
+    let _agent = Agent::start(&s.config);
+    let mut panel = s.panel.accept().await;
+    succeeded(panel.run(&job("j1", 1001, Action::Create(spec()))).await);
+    let to = |id| {
+        job(
+            id,
+            1001,
+            Action::Migrate {
+                node: "pve2".into(),
+            },
+        )
+    };
+    for id in ["j2", "j3"] {
+        let machine = succeeded(panel.run(&to(id)).await).machine.unwrap();
+        assert_eq!((machine.node.as_str(), machine.running), ("pve2", true));
+    }
+    let world = s.pve.world();
+    assert_eq!(world.count("POST", "/migrate"), 1);
+    assert_eq!(world.last("POST", "/migrate")["online"], "1");
+}
+
+#[tokio::test]
+async fn runs_containers_too() {
+    let s = Setup::new().await;
+    let _agent = Agent::start(&s.config);
+    let mut panel = s.panel.accept().await;
+    let mut spec = spec();
+    spec.container = true;
+    spec.template = "local:vztmpl/debian-12.tar.zst".into();
+    spec.limits.cpu = Some(1.5);
+    let machine = succeeded(
+        panel
+            .run(&job("j1", 1002, Action::Create(spec.clone())))
+            .await,
+    );
+    let machine = machine.machine.unwrap();
+    assert!(machine.running);
+    assert_eq!((machine.cores, machine.disk_gb), (2, 20));
+    assert_eq!(machine.mac.as_deref(), Some(common::pve::MAC));
+    {
+        let world = s.pve.world();
+        let vm = &world.vms[&1002];
+        assert_eq!(vm.config["description"], "thorn-instance: instance-1002");
+        assert_eq!(vm.config["cpulimit"], "1.5");
+        assert!(vm.ipset.as_ref().unwrap().contains("192.0.2.10"));
+        let sent = world.last("POST", "/lxc");
+        assert_eq!(sent["password"], "s3cret & more");
+        assert_eq!(sent["rootfs"], "local-lvm:20");
+    }
+
+    let net = Action::SetNetwork(network("192.0.2.40/24"));
+    succeeded(panel.run(&job("j2", 1002, net)).await);
+    let net0 = s.pve.world().vms[&1002].config["net0"].clone();
+    let net0 = net0.as_str().unwrap();
+    assert!(
+        net0.contains("ip=192.0.2.40/24") && net0.contains(common::pve::MAC),
+        "{net0}"
+    );
+    let bigger = ResizeSpec {
+        cores: Some(4),
+        memory_mb: Some(4096),
+        disk_gb: Some(40),
+    };
+    let machine = succeeded(panel.run(&job("j3", 1002, Action::Resize(bigger))).await);
+    assert_eq!(machine.machine.unwrap().disk_gb, 40);
+    succeeded(panel.run(&job("j4", 1002, Action::Reset)).await);
+    let password = Secret("new".into());
+    let state = panel
+        .run(&job("j5", 1002, Action::SetPassword { password }))
+        .await;
+    assert_eq!(failed(state), ErrorCode::Unsupported);
+    panel
+        .report_where(|r| r.instances.iter().any(|i| i.vmid == 1002))
+        .await;
+
+    // Only what the screen needs of the ticket gets out.
+    panel.ask("c1", 1002, Question::Console).await;
+    let _screen = s.panel.accept_at(&format!("{CONSOLE_PATH}c1")).await;
+    let password = Secret("PVEVNC:6".into());
+    assert_eq!(panel.answer("c1").await, Ok(Reply::Console { password }));
+
+    spec.template = "local:vztmpl/gone.tar.zst".into();
+    let state = panel
+        .run(&job("j6", 1002, Action::Reinstall(spec.clone())))
+        .await;
+    assert_eq!(failed(state), ErrorCode::NotFound);
+    assert!(s.pve.world().vms[&1002].running);
+    spec.template = "local:vztmpl/debian-12.tar.zst".into();
+    succeeded(panel.run(&job("j7", 1002, Action::Reinstall(spec))).await);
+    succeeded(panel.run(&job("j8", 1002, Action::Destroy)).await);
+    assert!(!s.pve.world().vms.contains_key(&1002));
+}
+
+#[tokio::test]
+async fn leaves_a_note_for_an_upgrade() {
+    let s = Setup::new().await;
+    let _agent = Agent::start(&s.config);
+    let mut panel = s.panel.accept().await;
+    for version in ["v9.9.9; reboot", "v0.3.0"] {
+        let ask = json!({ "type": "upgrade", "version": version });
+        panel.send_raw(&ask.to_string()).await;
+    }
+    let file = s.state_file("upgrade-request");
+    for _ in 0..500 {
+        if let Ok(note) = std::fs::read_to_string(&file) {
+            assert_eq!(note, "v0.3.0");
+            return;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+    }
+    panic!("no note");
 }

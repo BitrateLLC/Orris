@@ -18,6 +18,7 @@ pub const MAC: &str = "BC:24:11:00:00:01";
 #[derive(Clone, Default)]
 pub struct Vm {
     pub node: String,
+    pub container: bool,
     pub config: Map<String, Value>,
     pub running: bool,
     pub uptime: u64,
@@ -27,6 +28,7 @@ pub struct Vm {
     pub firewall: HashMap<String, String>,
     /// Name, config at that time.
     pub snapshots: Vec<(String, Map<String, Value>)>,
+    pub rules: Vec<Map<String, Value>>,
 }
 
 pub struct Request {
@@ -44,6 +46,8 @@ pub struct World {
     /// The next task of this kind fails.
     pub fail: Option<&'static str>,
     pub guest_agent: bool,
+    /// Id, notes and the machine at that time.
+    pub backups: Vec<(String, String, Vm)>,
     /// Task ids and how they end; machines being copied keep their lock until then.
     tasks: HashMap<String, (String, u32)>,
 }
@@ -96,7 +100,7 @@ impl FakePve {
         };
         let app = Router::new()
             .route(
-                "/api2/json/nodes/{node}/qemu/{vmid}/vncwebsocket",
+                "/api2/json/nodes/{node}/{kind}/{vmid}/vncwebsocket",
                 get(screen),
             )
             .fallback(handle)
@@ -221,9 +225,79 @@ fn answer(
             }
             Ok(json!({ "status": "stopped", "exitstatus": exit }))
         }
-        (_, ["nodes", node, "qemu", vmid, rest @ ..]) => {
+        ("GET", ["nodes", _, "storage", storage, "content"]) => {
+            let file = |id: &str| json!([{ "volid": id }]);
+            Ok(match (*storage, params["content"].as_str()) {
+                ("local", "iso") => file("local:iso/rescue.iso"),
+                ("local", "vztmpl") => file("local:vztmpl/debian-12.tar.zst"),
+                ("nas", "backup") => {
+                    let list = world.backups.iter().enumerate();
+                    let list = list.map(|(n, (id, notes, _))| {
+                        json!({ "volid": id, "notes": notes, "ctime": n, "size": 7 })
+                    });
+                    json!(list.collect::<Vec<_>>())
+                }
+                _ => return Err((500, "no such storage")),
+            })
+        }
+        ("DELETE", ["nodes", _, "storage", "nas", "content", id @ ..]) => {
+            let id = id.join("/");
+            world.backups.retain(|(b, ..)| *b != id);
+            Ok(Value::Null)
+        }
+        ("POST", ["nodes", _, "vzdump"]) => {
+            assert_eq!(params["remove"], "0");
+            let vmid = params["vmid"].parse().unwrap();
+            let id = format!("{}:backup/{}.zst", params["storage"], world.requests.len());
+            let vm = world.vms[&vmid].clone();
+            world
+                .backups
+                .push((id, params["notes-template"].clone(), vm));
+            Ok(task(world, "vzdump", vmid, "OK"))
+        }
+        ("POST", ["nodes", node, kind @ ("qemu" | "lxc")]) => {
+            let vmid = params["vmid"].parse().unwrap();
+            let archive = params.get("archive").or(params.get("ostemplate"));
+            let backup = world.backups.iter().find(|(id, ..)| Some(id) == archive);
+            if let Some((_, _, then)) = backup.cloned() {
+                if world.vms[&vmid].running {
+                    return Err((500, "unable to restore VM - VM is running"));
+                }
+                if !params.contains_key("allow-identity-mismatch") {
+                    return Err((400, "different uid; use 'allow-identity-mismatch' to go on"));
+                }
+                let vm = Vm {
+                    running: false,
+                    snapshots: Vec::new(),
+                    ..then
+                };
+                world.vms.insert(vmid, vm);
+                return Ok(task(world, "qmrestore", vmid, "OK"));
+            }
+            assert_eq!((*kind, params["unprivileged"].as_str()), ("lxc", "1"));
+            let mut vm = Vm {
+                node: node.to_string(),
+                container: true,
+                ..Vm::default()
+            };
+            for (key, value) in params {
+                vm.config.insert(key.clone(), value.clone().into());
+            }
+            for secret in ["password", "ssh-public-keys", "vmid", "ostemplate"] {
+                vm.config.remove(secret);
+            }
+            let (storage, gb) = params["rootfs"].split_once(':').unwrap();
+            let disk = format!("{storage}:vm-{vmid}-disk-0,size={gb}G");
+            vm.config.insert("rootfs".into(), disk.into());
+            let net = format!("{},hwaddr={MAC}", params["net0"]);
+            vm.config.insert("net0".into(), net.into());
+            world.vms.insert(vmid, vm);
+            Ok(task(world, "vzcreate", vmid, "OK"))
+        }
+        (_, ["nodes", node, kind @ ("qemu" | "lxc"), vmid, rest @ ..]) => {
             let vmid = vmid.parse().unwrap();
-            if world.vms.get(&vmid).is_none_or(|vm| vm.node != *node) {
+            let there = |vm: &Vm| vm.node == *node && vm.container == (*kind == "lxc");
+            if !world.vms.get(&vmid).is_some_and(there) {
                 return Err((500, "Configuration file does not exist"));
             }
             machine(world, method, vmid, rest, params)
@@ -236,7 +310,7 @@ fn resources(world: &World, kind: Option<&String>) -> Value {
     let mut list = Vec::new();
     for (vmid, vm) in &world.vms {
         list.push(json!({
-            "type": "qemu", "vmid": vmid, "node": vm.node, "name": vm.config.get("name"),
+            "type": if vm.container { "lxc" } else { "qemu" }, "vmid": vmid, "node": vm.node, "name": vm.config.get("name"),
             "template": vm.config.get("template").unwrap_or(&json!(0)),
             "tags": vm.config.get("tags"),
             "status": if vm.running { "running" } else { "stopped" },
@@ -244,15 +318,19 @@ fn resources(world: &World, kind: Option<&String>) -> Value {
             "uptime": vm.uptime, "netin": vm.netin, "netout": vm.netout,
         }));
     }
-    if kind.is_none() {
+    if kind.is_none_or(|k| k == "storage") {
         list.push(json!({
             "type": "node", "node": "pve1", "status": "online", "uptime": 99, "cpu": 0.25,
             "maxcpu": 32, "mem": 1, "maxmem": 8u64 << 30,
         }));
-        for (storage, content) in [("local-lvm", "images,rootdir"), ("local", "iso,vztmpl")] {
+        for (storage, content) in [
+            ("local-lvm", "images,rootdir"),
+            ("local", "iso,vztmpl"),
+            ("nas", "backup"),
+        ] {
             list.push(json!({
                 "type": "storage", "storage": storage, "node": "pve1", "content": content,
-                "plugintype": "lvmthin", "shared": 0, "disk": 10, "maxdisk": 100,
+                "plugintype": "lvmthin", "shared": 0, "disk": 10u64 << 30, "maxdisk": 100u64 << 30,
             }));
         }
     }
@@ -292,6 +370,10 @@ fn machine(
         }
         ("POST", ["vncproxy"]) => {
             assert_eq!(params["websocket"], "1");
+            if vm.container {
+                assert!(!params.contains_key("generate-password"));
+                return Ok(json!({ "port": 5900, "ticket": VNC_TICKET }));
+            }
             assert_eq!(params["generate-password"], "1");
             return if vm.running {
                 Ok(
@@ -330,6 +412,25 @@ fn machine(
         ("DELETE", ["firewall", "ipset", _, cidr @ ..]) => {
             assert!(vm.ipset.as_mut().unwrap().remove(&cidr.join("/")));
         }
+        ("GET", ["firewall", "rules"]) => {
+            let list = vm.rules.iter().enumerate().map(|(pos, rule)| {
+                let mut rule = rule.clone();
+                rule.insert("pos".into(), pos.into());
+                rule
+            });
+            return Ok(json!(list.collect::<Vec<_>>()));
+        }
+        ("POST", ["firewall", "rules"]) => {
+            let rule = params.iter().map(|(k, v)| (k.clone(), json!(v)));
+            vm.rules.insert(0, rule.collect());
+        }
+        ("DELETE", ["firewall", "rules", pos]) => {
+            vm.rules.remove(pos.parse().unwrap());
+        }
+        ("POST", ["migrate"]) => {
+            kind = "qmigrate";
+            vm.node = get("target");
+        }
         ("PUT", ["firewall", "options"]) => vm.firewall.extend(params.clone()),
         ("POST", ["agent", "set-user-password"]) => {
             return if world.guest_agent {
@@ -338,7 +439,8 @@ fn machine(
                 Err((500, "QEMU guest agent is not running"))
             };
         }
-        ("POST", ["config"]) => {
+        ("POST" | "PUT", ["config"]) => {
+            assert_eq!(method == "PUT", vm.container);
             for (key, value) in params {
                 if key == "delete" {
                     for key in value.split(',') {
@@ -352,8 +454,11 @@ fn machine(
         ("PUT", ["resize"]) => {
             kind = "resize";
             let drive = vm.config[&get("disk")].as_str().unwrap();
-            let (drive, _) = drive.split_once(",size=").unwrap();
-            let drive = format!("{drive},size={}", get("size"));
+            let (drive, rest) = drive.split_once(",size=").unwrap();
+            let rest = rest
+                .split_once(',')
+                .map_or(String::new(), |r| format!(",{}", r.1));
+            let drive = format!("{drive},size={}{rest}", get("size"));
             vm.config.insert(get("disk"), drive.into());
         }
         ("POST", ["status", what]) => {
@@ -406,17 +511,18 @@ fn machine(
         Some(id) => drop(world.vms.insert(id, vm)),
         None => drop(world.vms.remove(&vmid)),
     }
-    if rest.first() == Some(&"firewall") {
+    if rest.first() == Some(&"firewall") || method == "PUT" && kind == "qmconfig" {
         return Ok(Value::Null);
     }
-    let node = "pve1";
+    let exit = if fails { "out of space" } else { "OK" };
+    Ok(task(world, kind, after.unwrap_or(vmid), exit))
+}
+
+fn task(world: &mut World, kind: &str, vmid: u32, exit: &str) -> Value {
     let id = format!(
-        "UPID:{node}:{:08X}:{kind}:{vmid}:orris@pve!agent:",
+        "UPID:pve1:{:08X}:{kind}:{vmid}:orris@pve!agent:",
         world.tasks.len()
     );
-    let exit = if fails { "out of space" } else { "OK" };
-    world
-        .tasks
-        .insert(id.clone(), (exit.into(), after.unwrap_or(vmid)));
-    Ok(id.into())
+    world.tasks.insert(id.clone(), (exit.into(), vmid));
+    id.into()
 }

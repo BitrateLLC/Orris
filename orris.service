@@ -4,23 +4,27 @@ After=network-online.target pveproxy.service
 Wants=network-online.target
 
 [Service]
-ExecStart=/usr/local/bin/orris
-EnvironmentFile=/etc/orris.env
-# The authority that signed the certificate of the local API. Only root may read the original.
-LoadCredential=pve-ca.pem:/etc/pve/pve-root-ca.pem
-Environment=PVE_CA_FILE=%d/pve-ca.pem
+# The authority that signed the certificate of the local API. Only root may read the original,
+# and it changes when the node joins a cluster.
+ExecStartPre=-+/usr/bin/install -m 644 /etc/pve/pve-root-ca.pem /usr/local/bin/Orris/pve-ca.pem
+ExecStart=/usr/local/bin/Orris/orris -c /usr/local/bin/Orris/config.json
+WorkingDirectory=/usr/local/bin/Orris
 Restart=always
 RestartSec=5
 
-DynamicUser=yes
-StateDirectory=orris
-StateDirectoryMode=0700
+User=orris
+Group=orris
 UMask=0077
+ProtectSystem=strict
+ReadWritePaths=/usr/local/bin/Orris/state
 ProtectHome=yes
+PrivateTmp=yes
 PrivateDevices=yes
 ProtectKernelTunables=yes
 ProtectKernelModules=yes
 ProtectControlGroups=yes
+NoNewPrivileges=yes
+RestrictSUIDSGID=yes
 RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX
 CapabilityBoundingSet=
 SystemCallFilter=@system-service

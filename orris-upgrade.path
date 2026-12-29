@@ -1,0 +1,8 @@
+[Unit]
+Description=Upgrades of Orris that the panel asks for
+
+[Path]
+PathExists=/usr/local/bin/Orris/state/upgrade-request
+
+[Install]
+WantedBy=multi-user.target

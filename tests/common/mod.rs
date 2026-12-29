@@ -59,6 +59,7 @@ impl Setup {
             report_every: Duration::from_millis(100),
             parallel_jobs: 4,
             poll_every: Duration::from_millis(10),
+            can_upgrade: true,
         };
         Self { pve, panel, config }
     }
@@ -98,6 +99,9 @@ pub fn spec() -> CreateSpec {
             password: Some(Secret("s3cret & more".into())),
             ssh_keys: vec!["ssh-ed25519 AAAA+/= me@home".into()],
         },
+        limits: Limits::default(),
+        firewall: Firewall::default(),
+        container: false,
     }
 }
 

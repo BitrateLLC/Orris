@@ -121,21 +121,21 @@ async fn console(config: &Config, pve: &Pve, ask: &Ask) -> Result<(Secret, Socke
         return fail(ErrorCode::Invalid, "bad id");
     }
     let guest = owned(pve, &ask.instance, ask.vmid).await?;
-    let proxy = pve
-        .call(
-            Method::POST,
-            &format!("{}/vncproxy", guest.path),
-            vec![
-                ("websocket", "1".into()),
-                // Else the ticket itself is the password, which is not for customers.
-                ("generate-password", "1".into()),
-            ],
-        )
-        .await?;
+    let mut params = vec![("websocket", "1".into())];
+    if !guest.container {
+        // Else the ticket itself is the password, which is not for customers.
+        params.push(("generate-password", "1".into()));
+    }
+    let path = format!("{}/vncproxy", guest.path);
+    let proxy = pve.call(Method::POST, &path, params).await?;
     let text = |key: &str| proxy[key].as_str();
-    let (Some(port), Some(ticket), Some(password)) =
-        (number(&proxy["port"]), text("ticket"), text("password"))
-    else {
+    let (Some(port), Some(ticket), Some(password)) = (
+        number(&proxy["port"]),
+        text("ticket"),
+        // Containers know no other; VNC only looks at this much of it, and nobody can
+        // do anything else with that.
+        text("password").or_else(|| text("ticket")?.get(..8)),
+    ) else {
         return fail(ErrorCode::Pve, "Proxmox VE did not say where the screen is");
     };
     // Proxmox VE waits a few seconds for this and then gives up.

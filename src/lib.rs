@@ -14,6 +14,7 @@ pub mod pve;
 mod questions;
 mod socket;
 mod tls;
+pub mod upgrade;
 mod usage;
 mod worker;
 
@@ -21,6 +22,12 @@ use std::sync::Arc;
 use tokio::sync::watch;
 
 use config::Config;
+
+/// The tag of the release without its `v`; the one in `Cargo.toml` if built by hand.
+pub const VERSION: &str = match option_env!("ORRIS_BUILD_VERSION") {
+    Some(version) => version,
+    None => env!("CARGO_PKG_VERSION"),
+};
 
 /// Runs the agent; only returns if it cannot start.
 pub async fn run(config: Config) -> Result<(), String> {
