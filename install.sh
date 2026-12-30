@@ -294,15 +294,23 @@ remove_pve_account() {
 }
 
 uninstall_orris() {
-  systemctl disable --now orris orris-upgrade.path 2>/dev/null || true
-  rm -f "${UNITS}/orris.service" "${UNITS}/orris-upgrade.service" "${UNITS}/orris-upgrade.path"
+  local unit
+  # One at a time: systemd does nothing at all if one of them is not there.
+  for unit in orris-upgrade.path orris-upgrade.service orris.service; do
+    systemctl stop "${unit}" 2>/dev/null || true
+    systemctl disable --quiet "${unit}" 2>/dev/null || true
+    systemctl reset-failed "${unit}" 2>/dev/null || true
+    # With what 'systemctl edit' made.
+    rm -rf "${UNITS:?}/${unit}" "${UNITS:?}/${unit}.d"
+  done
   systemctl daemon-reload
-  systemctl reset-failed orris 2>/dev/null || true
   remove_pve_account || say "Remove the user ${PVE_USER} and the role ${ROLE} in Proxmox VE by hand"
   remove_old
   rm -f "${LINK}"
   rm -rf "${DIR}"
-  if grep -q "^${RUN_USER}:" /etc/passwd; then userdel "${RUN_USER}"; fi
+  if grep -q "^${RUN_USER}:" /etc/passwd; then userdel "${RUN_USER}" || say "Remove the user ${RUN_USER} by hand"; fi
+  # Usually goes with the user.
+  if grep -q "^${RUN_USER}:" /etc/group; then groupdel "${RUN_USER}" || say "Remove the group ${RUN_USER} by hand"; fi
   say "Orris is gone, with its settings and records. The virtual machines are untouched."
 }
 
