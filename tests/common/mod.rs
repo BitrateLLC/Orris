@@ -34,6 +34,15 @@ impl Drop for Agent {
     }
 }
 
+/// Options in some order.
+#[allow(dead_code)]
+pub fn options(setting: &serde_json::Value) -> Vec<String> {
+    let text = setting.as_str().unwrap();
+    let mut options: Vec<String> = text.split(',').map(str::to_string).collect();
+    options.sort();
+    options
+}
+
 pub struct Setup {
     pub pve: pve::FakePve,
     pub panel: panel::FakePanel,
@@ -55,10 +64,15 @@ impl Setup {
             pve_url: pve.url.clone(),
             pve_token: pve::TOKEN.into(),
             pve_ca: None,
+            pve_pool: None,
+            pve_ha: false,
+            template_results: state_dir.join("results"),
+            can_build: false,
             state_dir,
             report_every: Duration::from_millis(100),
             parallel_jobs: 4,
             poll_every: Duration::from_millis(10),
+            list_behind: Duration::ZERO,
             can_upgrade: true,
         };
         Self { pve, panel, config }
@@ -117,6 +131,7 @@ pub fn network(address: &str) -> Network {
         ipv6: None,
         extra_ips: vec![],
         nameservers: vec!["192.0.2.53".parse().unwrap()],
+        private: None,
     }
 }
 

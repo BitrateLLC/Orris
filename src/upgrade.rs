@@ -14,9 +14,27 @@ use crate::journal::write_file;
 const NOTE: &str = "upgrade-request";
 
 pub fn features(config: &Config) -> Vec<String> {
-    use protocol::{BACKUPS, CONTAINERS, FIREWALL, LIMITS, MIGRATE, RESCUE, UPGRADE};
-    let mut names = vec![LIMITS, FIREWALL, BACKUPS, RESCUE, MIGRATE, CONTAINERS];
+    use protocol::{
+        ADOPT, BACKUPS, COMPARE, CONTAINERS, DISKS, FIREWALL, FULL_BACKUPS, HA, LIMITS, MIGRATE,
+        PRIVATE, RESCUE, TASKS, TEMPLATES, UPGRADE,
+    };
+    let mut names = vec![
+        LIMITS,
+        FIREWALL,
+        BACKUPS,
+        RESCUE,
+        MIGRATE,
+        CONTAINERS,
+        DISKS,
+        PRIVATE,
+        TASKS,
+        COMPARE,
+        ADOPT,
+        FULL_BACKUPS,
+    ];
     names.extend(config.can_upgrade.then_some(UPGRADE));
+    names.extend(config.can_build.then_some(TEMPLATES));
+    names.extend(config.pve_ha.then_some(HA));
     names.into_iter().map(str::to_string).collect()
 }
 
@@ -48,6 +66,11 @@ fn is_release(tag: &str) -> bool {
 /// Whether the installer set up what is needed.
 pub fn is_set_up() -> bool {
     Path::new("/etc/systemd/system/orris-upgrade.path").exists()
+}
+
+/// The same for making templates. The images are for this kind of machine only.
+pub fn builds_templates() -> bool {
+    cfg!(target_arch = "x86_64") && Path::new("/etc/systemd/system/orris-template.path").exists()
 }
 
 #[cfg(test)]

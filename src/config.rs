@@ -15,12 +15,22 @@ pub struct Config {
     pub pve_token: String,
     /// Certificate authority of the Proxmox VE API; public ones are trusted if absent.
     pub pve_ca: Option<PathBuf>,
+    /// The resource pool all our machines are in, if the account only has rights there.
+    pub pve_pool: Option<String>,
+    /// Whether the account may have Proxmox VE start machines on other nodes.
+    pub pve_ha: bool,
     pub state_dir: PathBuf,
+    /// Where the installer says how making templates went. Only root writes there.
+    pub template_results: PathBuf,
+    /// Whether the installer left somebody who makes templates.
+    pub can_build: bool,
     pub report_every: Duration,
-    /// How many jobs run at once, each on another machine.
+    /// How many slow jobs run at once, and as many quick ones; each on another machine.
     pub parallel_jobs: usize,
     /// How often to look whether a task of Proxmox VE is done.
     pub poll_every: Duration,
+    /// How old what the list of machines says may be.
+    pub list_behind: Duration,
     /// Whether the installer left somebody who can replace the agent.
     pub can_upgrade: bool,
 }
@@ -37,6 +47,9 @@ struct File {
     pve_url: String,
     /// Relative ones start at the file, not at wherever the agent was started.
     pve_ca_file: Option<PathBuf>,
+    pve_pool: Option<String>,
+    #[serde(default)]
+    pve_ha: bool,
     #[serde(default = "thirty")]
     report_interval_secs: u64,
     #[serde(default = "four")]
@@ -83,6 +96,13 @@ impl Config {
                 return Err(format!("{name} is empty"));
             }
         }
+        // It is a part of paths and of the name of the pool for the templates.
+        let sane = |b: u8| b.is_ascii_alphanumeric() || b"_-.".contains(&b);
+        if let Some(pool) = &file.pve_pool
+            && !(pool.starts_with(|c: char| c.is_ascii_alphanumeric()) && pool.bytes().all(sane))
+        {
+            return Err("pve_pool is no name of a pool".into());
+        }
         // Passwords of customers travel over both connections.
         for (name, url) in [("panel_url", &file.panel_url), ("pve_url", &file.pve_url)] {
             let local = ["http://127.0.0.1", "http://localhost", "http://[::1]"]
@@ -103,10 +123,15 @@ impl Config {
             pve_url: without_slash(&file.pve_url),
             pve_token: file.pve_token.trim().into(),
             pve_ca: file.pve_ca_file.map(|p| dir.join(p)),
+            pve_pool: file.pve_pool,
+            pve_ha: file.pve_ha,
             state_dir: dir.join("state"),
+            template_results: dir.join("template-results"),
+            can_build: crate::upgrade::builds_templates(),
             report_every: Duration::from_secs(file.report_interval_secs.max(5)),
             parallel_jobs: file.parallel_jobs.clamp(1, 64),
             poll_every: Duration::from_secs(1),
+            list_behind: Duration::from_secs(60),
             can_upgrade: crate::upgrade::is_set_up(),
         })
     }
@@ -137,7 +162,7 @@ mod tests {
         let config = parse(|_| ()).unwrap();
         assert_eq!(config.panel_url, "https://panel.example.com");
         assert_eq!(config.pve_url, "https://127.0.0.1:8006");
-        assert_eq!(config.pve_ca, None);
+        assert_eq!((config.pve_ca, config.pve_pool), (None, None));
         assert_eq!(config.state_dir, Path::new("/opt/Orris/state"));
         assert_eq!(config.report_every, Duration::from_secs(30));
         assert_eq!(config.parallel_jobs, 4);
@@ -162,6 +187,12 @@ mod tests {
         let error = |name: &str, value: Value| parse(|f| f[name] = value).err().unwrap();
         assert!(error("panel_url", json!("http://panel.example.com")).contains("panel_url"));
         assert!(error("panel_url", json!("http://localhost.example.com")).contains("https"));
+        for pool in ["", "..", "a/b", "a b"] {
+            assert!(
+                error("pve_pool", json!(pool)).contains("pve_pool"),
+                "{pool}"
+            );
+        }
         assert!(error("token", json!(" ")).contains("token is empty"));
         assert!(error("paralel_jobs", json!(2)).contains("paralel_jobs"));
         assert!(parse(|f| f["pve_url"] = json!("http://localhost:8006")).is_ok());

@@ -13,8 +13,9 @@ use tokio::sync::{mpsc, watch};
 use tokio::time::{Instant, interval, sleep, timeout};
 use tokio_tungstenite::tungstenite::Message;
 
+use crate::check::firewall_problems;
 use crate::config::Config;
-use crate::pve::{Pve, truthy};
+use crate::pve::Pve;
 use crate::questions;
 use crate::socket::{self, Failure, Refused};
 use crate::upgrade;
@@ -25,6 +26,8 @@ const PING_EVERY: Duration = Duration::from_secs(20);
 /// Without a sign of life for this long, the connection is dead.
 const SILENCE_LIMIT: Duration = Duration::from_secs(65);
 const LONGEST_WAIT: Duration = Duration::from_secs(60);
+/// The panel has to hear from us soon, also if a node takes its time to say how it is.
+const FIREWALL_LIMIT: Duration = Duration::from_secs(10);
 
 pub type Usage = Option<(Inventory, Report)>;
 
@@ -33,11 +36,12 @@ pub async fn stay_connected(
     config: &Arc<Config>,
     worker: &Arc<Worker>,
     usage: watch::Receiver<Usage>,
+    firewall: watch::Receiver<Option<bool>>,
 ) {
     let mut wait = Duration::from_secs(1);
     loop {
         let started = Instant::now();
-        let end = match connect_and_serve(config, worker, usage.clone()).await {
+        let end = match connect_and_serve(config, worker, usage.clone(), firewall.clone()).await {
             Ok(()) => "the panel closed the connection".to_string(),
             Err(err) => err.to_string(),
         };
@@ -60,6 +64,7 @@ async fn connect_and_serve(
     config: &Arc<Config>,
     worker: &Arc<Worker>,
     mut usage: watch::Receiver<Usage>,
+    mut firewall: watch::Receiver<Option<bool>>,
 ) -> Result<(), Failure> {
     let socket = match socket::open(socket::to_panel(config, WS_PATH)?, None).await {
         Err(err) if err.downcast_ref::<Refused>().is_some_and(|r| r.0 == 401) => {
@@ -73,7 +78,14 @@ async fn connect_and_serve(
         Ok(timeout(SEND_LIMIT, tx.send(frame)).await??)
     };
 
-    send(text(&hello(config, worker).await)).await?;
+    let mut about_us = hello(config, worker).await;
+    send(text(&AgentMessage::Hello(about_us.clone()))).await?;
+    // What was seen before is older than what we just said, unless we could not tell.
+    if about_us.firewall_enabled.is_none() {
+        firewall.mark_changed();
+    } else {
+        firewall.mark_unchanged();
+    }
     usage.mark_changed();
     let mut sent_inventory = None;
     let mut news = worker.journal.watch();
@@ -118,6 +130,15 @@ async fn connect_and_serve(
                 }
                 send(text(&AgentMessage::Report(report))).await?;
             }
+            _ = firewall.changed() => {
+                let now = *firewall.borrow_and_update();
+                if now.is_some() && now != about_us.firewall_enabled {
+                    about_us.firewall_enabled = now;
+                    let unfinished = worker.journal.unfinished();
+                    about_us.unfinished_jobs = unfinished.into_iter().map(|j| j.id).collect();
+                    send(text(&AgentMessage::Hello(about_us.clone()))).await?;
+                }
+            }
             _ = ping.tick() => {
                 if last_heard.elapsed() > SILENCE_LIMIT {
                     return Err("the panel went silent".into());
@@ -132,19 +153,38 @@ fn text(message: &AgentMessage) -> Message {
     Message::text(serde_json::to_string(message).expect("messages are plain data"))
 }
 
-async fn hello(config: &Config, worker: &Worker) -> AgentMessage {
+/// Whether the firewall keeps machines to their addresses, for as long as the agent runs.
+pub async fn watch_firewall(pve: &Pve, every: Duration, seen: watch::Sender<Option<bool>>) {
+    let mut tick = interval(every);
+    tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    loop {
+        tick.tick().await;
+        match firewall_problems(pve).await {
+            Ok(problems) => {
+                let on = Some(problems.is_empty());
+                // Also if nothing changed: a connection may have seen something else meanwhile.
+                if seen.send_replace(on) != on && !problems.is_empty() {
+                    tracing::warn!("{}", problems.join("; "));
+                }
+            }
+            Err(err) => tracing::warn!(%err, "cannot see the firewall"),
+        }
+    }
+}
+
+async fn hello(config: &Config, worker: &Worker) -> Hello {
     let pve: &Pve = &worker.pve;
     let version = pve.get("/version").await.ok();
-    let firewall = pve.get("/cluster/firewall/options").await.ok();
+    let firewall = timeout(FIREWALL_LIMIT, firewall_problems(pve)).await;
     let unfinished = worker.journal.unfinished();
-    AgentMessage::Hello(Hello {
+    Hello {
         protocol: PROTOCOL_VERSION,
         agent_version: crate::VERSION.into(),
         pve_version: version.and_then(|v| Some(v["version"].as_str()?.to_string())),
-        firewall_enabled: firewall.map(|f| truthy(&f["enable"])),
+        firewall_enabled: firewall.ok().and_then(|f| Some(f.ok()?.is_empty())),
         unfinished_jobs: unfinished.into_iter().map(|j| j.id).collect(),
         features: upgrade::features(config),
-    })
+    }
 }
 
 /// Handles a message. The answer is only for a job that was refused right away.
@@ -158,6 +198,10 @@ fn receive(config: &Config, worker: &Arc<Worker>, message: &str) -> Option<Agent
             return None;
         }
         Ok(PanelMessage::Job(job)) => worker.submit(*job).err()?,
+        Ok(PanelMessage::CancelJob { id }) => {
+            worker.cancel(&id);
+            return None;
+        }
         Ok(PanelMessage::Ask(_)) => return None,
         Ok(PanelMessage::Upgrade { version }) => {
             upgrade::request(config, &version);

@@ -1,11 +1,12 @@
 //! What a machine may take from its node and who may talk to it.
 
 use reqwest::Method;
+use serde_json::{Value, json};
 use thorn_idc_protocol::{Firewall, Limits, Proto, Rule};
 
 use super::{Guest, Run, invalid, items};
 use crate::guest;
-use crate::pve::{Params, Result, number};
+use crate::pve::{Params, Result, number, segment, truthy};
 
 /// Tells our rules from those somebody made by hand.
 const OURS: &str = "thorn";
@@ -23,10 +24,12 @@ impl Run<'_> {
                 limits.cpu.map(|c| c.to_string()).unwrap_or_default(),
             ));
         }
-        let disk = (!guest.container)
-            .then(|| guest::main_disk(&guest.config))
-            .flatten();
-        if let Some((key, _)) = &disk {
+        let mut disks = Vec::new();
+        if !guest.container {
+            disks.extend(guest::main_disk(&guest.config).map(|(key, _)| key));
+            disks.extend(guest::data_disks(&guest.config).into_iter().map(|d| d.key));
+        }
+        for key in &disks {
             let drive = guest.config[key].as_str().unwrap_or_default();
             let limited = guest::limit_disk(drive, limits);
             if limited != drive {
@@ -40,35 +43,19 @@ impl Run<'_> {
     }
 
     /// Brings in the new rules above the old ones and then drops those, so that the machine
-    /// is never without.
+    /// is never without. Those made by hand come first: a customer must not get around them.
     pub(super) async fn set_firewall(&self, guest: &Guest, firewall: &Firewall) -> Result<()> {
         firewall.rules.iter().try_for_each(check_rule)?;
         let path = format!("{}/firewall/rules", guest.path);
-        let mut wanted: Vec<Params<'static>> = firewall.rules.iter().flat_map(rule).collect();
-        if firewall.block_smtp {
-            wanted.push(vec![
-                ("type", "out".into()),
-                ("action", "REJECT".into()),
-                ("proto", "tcp".into()),
-                ("dport", "25".into()),
-            ]);
+        let mut wanted = wanted_rules(firewall);
+        let now = self.pve.get(&path).await?;
+        let (ours, by_hand): (Vec<&Value>, Vec<&Value>) = items(&now).partition(is_ours);
+        // Without effect until they are where they belong.
+        let enable = if by_hand.is_empty() { "1" } else { "0" };
+        for params in &mut wanted {
+            params.extend([("enable", enable.into()), ("comment", OURS.into())]);
         }
-        let old = self.pve.get(&path).await?;
-        let mut old: Vec<usize> = items(&old)
-            .filter(|r| r["comment"].as_str().is_some_and(|c| c.trim() == OURS))
-            .filter_map(|r| Some(number(&r["pos"])? as usize))
-            .collect();
-        // Each new rule goes to the top.
-        let new = wanted.len();
-        for mut params in wanted.into_iter().rev() {
-            params.extend([("enable", "1".into()), ("comment", OURS.into())]);
-            self.change(Method::POST, &path, params).await?;
-        }
-        old.sort_unstable();
-        for pos in old.into_iter().rev() {
-            let path = format!("{path}/{}", pos + new);
-            self.change(Method::DELETE, &path, vec![]).await?;
-        }
+        self.replace_rules(guest, &ours, &by_hand, wanted).await?;
         let policy = if firewall.closed { "DROP" } else { "ACCEPT" };
         let options = vec![
             ("enable", "1".into()),
@@ -78,6 +65,210 @@ impl Run<'_> {
         let path = format!("{}/firewall/options", guest.path);
         self.change(Method::PUT, &path, options).await
     }
+
+    /// The rules are then those to `keep`, in their order, and the wanted ones. With any to
+    /// keep, the wanted ones have to come disabled.
+    async fn replace_rules(
+        &self,
+        guest: &Guest,
+        old: &[&Value],
+        keep: &[&Value],
+        wanted: Vec<Params<'_>>,
+    ) -> Result<()> {
+        let path = format!("{}/firewall/rules", guest.path);
+        // Each new rule goes to the top.
+        let new = wanted.len();
+        for params in wanted.into_iter().rev() {
+            self.change(Method::POST, &path, params).await?;
+        }
+        let mut keep: Vec<usize> = keep
+            .iter()
+            .filter_map(|r| Some(number(&r["pos"])? as usize))
+            .collect();
+        keep.sort_unstable();
+        // From the last one on, each to the top, which moves the others down by one.
+        for (moved, pos) in keep.iter().rev().enumerate() {
+            let path = format!("{path}/{}", new + pos + moved);
+            if new > 0 {
+                self.change(Method::PUT, &path, vec![("moveto", "0".into())])
+                    .await?;
+            }
+        }
+        if !keep.is_empty() {
+            for pos in keep.len()..keep.len() + new {
+                let path = format!("{path}/{pos}");
+                self.change(Method::PUT, &path, vec![("enable", "1".into())])
+                    .await?;
+            }
+        }
+        let mut old: Vec<usize> = old
+            .iter()
+            .filter_map(|r| Some(number(&r["pos"])? as usize))
+            .collect();
+        old.sort_unstable();
+        for (n, pos) in old.iter().enumerate().rev() {
+            // Unless something was moved, they are still among those to keep.
+            let pos = if new > 0 { keep.len() + new + n } else { *pos };
+            self.change(Method::DELETE, &format!("{path}/{pos}"), vec![])
+                .await?;
+        }
+        Ok(())
+    }
+
+    /// All of the firewall of a machine, for [`Self::put_back_firewall`].
+    pub(super) async fn whole_firewall(&self, guest: &Guest) -> Result<Value> {
+        let base = format!("{}/firewall", guest.path);
+        let mut sets = self.pve.get(&format!("{base}/ipset")).await?;
+        for set in sets.as_array_mut().into_iter().flatten() {
+            let name = segment(set["name"].as_str().unwrap_or_default());
+            set["entries"] = self.pve.get(&format!("{base}/ipset/{name}")).await?;
+        }
+        Ok(json!({
+            "aliases": self.pve.get(&format!("{base}/aliases")).await?,
+            "sets": sets,
+            "rules": self.pve.get(&format!("{base}/rules")).await?,
+            "options": self.pve.get(&format!("{base}/options")).await?,
+        }))
+    }
+
+    /// Makes the firewall what it was `before`: with a backup comes that of its time, which may
+    /// allow addresses that are somebody else's by now. For a machine that is off.
+    pub(super) async fn put_back_firewall(&self, guest: &Guest, before: &Value) -> Result<()> {
+        let base = format!("{}/firewall", guest.path);
+        let now = self.whole_firewall(guest).await?;
+        let named = |list: &Value, name: &Value| items(list).find(|i| i["name"] == *name).cloned();
+
+        // First what the others refer to.
+        for alias in items(&before["aliases"]) {
+            let path = format!("{base}/aliases");
+            match named(&now["aliases"], &alias["name"]) {
+                None => self.change(Method::POST, &path, settings(alias)).await?,
+                Some(is) if is["cidr"] != alias["cidr"] => {
+                    let name = segment(alias["name"].as_str().unwrap_or_default());
+                    let mut params = settings(alias);
+                    params.retain(|(key, _)| *key != "name");
+                    self.change(Method::PUT, &format!("{path}/{name}"), params)
+                        .await?;
+                }
+                Some(_) => {}
+            }
+        }
+        // A set only the backup knows does no harm: no rule is left that names it.
+        for set in items(&before["sets"]) {
+            let path = format!("{base}/ipset");
+            let is = named(&now["sets"], &set["name"]);
+            if is.is_none() {
+                let mut params = settings(set);
+                params.retain(|(key, _)| ["name", "comment"].contains(key));
+                self.change(Method::POST, &path, params).await?;
+            }
+            let is = is.unwrap_or_default();
+            let path = format!(
+                "{path}/{}",
+                segment(set["name"].as_str().unwrap_or_default())
+            );
+            let same = |a: &Value, b: &Value| {
+                a["cidr"] == b["cidr"] && truthy(&a["nomatch"]) == truthy(&b["nomatch"])
+            };
+            for entry in items(&is["entries"]) {
+                if !items(&set["entries"]).any(|e| same(e, entry)) {
+                    let cidr = segment(entry["cidr"].as_str().unwrap_or_default());
+                    self.change(Method::DELETE, &format!("{path}/{cidr}"), vec![])
+                        .await?;
+                }
+            }
+            for entry in items(&set["entries"]) {
+                if !items(&is["entries"]).any(|e| same(e, entry)) {
+                    self.change(Method::POST, &path, settings(entry)).await?;
+                }
+            }
+        }
+        // One with errors never had an effect, and Proxmox VE does not take it again.
+        let rules = |all: &Value| -> Vec<Params<'static>> {
+            let good = items(all).filter(|r| r["errors"].is_null());
+            good.map(settings).collect()
+        };
+        let wanted = rules(&before["rules"]);
+        if wanted != rules(&now["rules"]) {
+            let old: Vec<&Value> = items(&now["rules"]).collect();
+            self.replace_rules(guest, &old, &[], wanted).await?;
+        }
+        let mut options = settings(&before["options"]);
+        let gone: Vec<&str> = settings(&now["options"])
+            .into_iter()
+            .map(|(key, _)| key)
+            .filter(|key| before["options"][*key].is_null())
+            .collect();
+        if !gone.is_empty() {
+            options.push(("delete", gone.join(",")));
+        }
+        if options.is_empty() {
+            return Ok(());
+        }
+        self.change(Method::PUT, &format!("{base}/options"), options)
+            .await
+    }
+}
+
+pub(super) fn is_ours(rule: &&Value) -> bool {
+    rule["comment"].as_str().is_some_and(|c| c.trim() == OURS)
+}
+
+/// What the panel wants, in the words of Proxmox VE.
+pub(super) fn wanted_rules(firewall: &Firewall) -> Vec<Params<'static>> {
+    let mut wanted: Vec<Params<'static>> = firewall.rules.iter().flat_map(rule).collect();
+    if firewall.block_smtp {
+        wanted.push(vec![
+            ("type", "out".into()),
+            ("action", "REJECT".into()),
+            ("proto", "tcp".into()),
+            ("dport", "25".into()),
+        ]);
+    }
+    wanted
+}
+
+/// What can be set of an alias, a set, an entry of one, a rule or the options.
+const SETTINGS: [&str; 25] = [
+    "name",
+    "cidr",
+    "nomatch",
+    "comment",
+    "type",
+    "action",
+    "enable",
+    "macro",
+    "iface",
+    "source",
+    "dest",
+    "proto",
+    "sport",
+    "dport",
+    "icmp-type",
+    "log",
+    "dhcp",
+    "ndp",
+    "radv",
+    "ipfilter",
+    "macfilter",
+    "policy_in",
+    "policy_out",
+    "log_level_in",
+    "log_level_out",
+];
+
+/// Something Proxmox VE listed, as it takes it back.
+fn settings(listed: &Value) -> Params<'static> {
+    let text = |value: &Value| match value {
+        Value::String(s) => Some(s.clone()),
+        Value::Number(n) => Some(n.to_string()),
+        Value::Bool(b) => Some(u8::from(*b).to_string()),
+        _ => None,
+    };
+    SETTINGS
+        .iter()
+        .filter_map(|key| Some((*key, text(&listed[*key])?)))
+        .collect()
 }
 
 /// A rule in the words of Proxmox VE, which counts ICMP of IPv6 as something else.

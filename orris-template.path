@@ -1,0 +1,8 @@
+[Unit]
+Description=Templates for Orris that the panel asks for
+
+[Path]
+PathExists=/usr/local/bin/Orris/state/template-request
+
+[Install]
+WantedBy=multi-user.target

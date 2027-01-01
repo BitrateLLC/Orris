@@ -1,3 +1,5 @@
+#![allow(dead_code)] // every test file uses another part
+
 use futures_util::{SinkExt, StreamExt};
 use std::time::Duration;
 use thorn_idc_protocol::*;
@@ -126,7 +128,7 @@ impl Connection {
     pub async fn reaches(&mut self, id: &str, step: Step) {
         self.find(|m| match m {
             AgentMessage::JobUpdate { id: i, state } if i == id => {
-                (state == JobState::Running { step }).then_some(())
+                matches!(state, JobState::Running { step: s, .. } if s == step).then_some(())
             }
             _ => None,
         })

@@ -4,19 +4,20 @@ use futures_util::{SinkExt, StreamExt};
 use reqwest::Method;
 use reqwest::header::{AUTHORIZATION, SEC_WEBSOCKET_PROTOCOL};
 use serde_json::Value;
-use std::sync::Arc;
+use std::collections::HashMap;
+use std::sync::{Arc, LazyLock, Mutex, PoisonError};
 use std::time::Duration;
 use thorn_idc_protocol::{
     AgentMessage, Ask, CONSOLE_PATH, ErrorCode, JobError, Point, Question, Reply, Secret, Span,
 };
 use tokio::sync::{Semaphore, mpsc};
-use tokio::time::{interval, timeout};
+use tokio::time::{Instant, interval, timeout};
 use tokio_tungstenite::tungstenite::Message;
 use tokio_tungstenite::tungstenite::client::IntoClientRequest;
 use tokio_tungstenite::tungstenite::http::HeaderValue;
 
 use crate::config::Config;
-use crate::jobs::{items, owned};
+use crate::jobs::{all_backups, all_machines, compare, items, owned};
 use crate::pve::{Pve, Result, fail, number, segment};
 use crate::socket::{self, Failure, Socket};
 use crate::worker::Worker;
@@ -26,8 +27,41 @@ const MOST_AT_ONCE: usize = 64;
 const MOST_POINTS: usize = 180;
 const SEND_LIMIT: Duration = Duration::from_secs(20);
 const PING_EVERY: Duration = Duration::from_secs(25);
+/// The panel answers every ping; without a word for this long it is gone.
+const SILENCE_LIMIT: Duration = Duration::from_secs(80);
+/// Screens stay open for hours, so they have places of their own.
+const MOST_CONSOLES: usize = 200;
+/// Else a single customer could take all of them.
+const MOST_OF_ONE_MACHINE: usize = 4;
 
 static PERMITS: Semaphore = Semaphore::const_new(MOST_AT_ONCE);
+static CONSOLES: LazyLock<Mutex<HashMap<u32, usize>>> = LazyLock::new(Mutex::default);
+
+/// A place for one screen, free again once this is dropped.
+struct Place(u32);
+
+impl Place {
+    fn take(vmid: u32) -> Option<Self> {
+        let mut open = CONSOLES.lock().unwrap_or_else(PoisonError::into_inner);
+        let all: usize = open.values().sum();
+        let of_this = open.entry(vmid).or_default();
+        if all >= MOST_CONSOLES || *of_this >= MOST_OF_ONE_MACHINE {
+            return None;
+        }
+        *of_this += 1;
+        Some(Self(vmid))
+    }
+}
+
+impl Drop for Place {
+    fn drop(&mut self) {
+        let mut open = CONSOLES.lock().unwrap_or_else(PoisonError::into_inner);
+        if let Some(n) = open.get_mut(&self.0) {
+            *n -= 1;
+        }
+        open.retain(|_, n| *n > 0);
+    }
+}
 
 /// Works on the answer aside, so that jobs and reports go on.
 pub fn take(
@@ -42,24 +76,39 @@ pub fn take(
             let id = ask.id.clone();
             let _ = answers.send(AgentMessage::Answer { id, outcome });
         };
-        let Ok(_permit) = PERMITS.try_acquire() else {
-            return answer(fail(ErrorCode::Agent, "too many questions at once"));
-        };
         let pve = &worker.pve;
         match ask.question {
-            Question::Metrics { span } => answer(metrics(pve, &ask, span).await),
-            Question::Console => match console(&config, pve, &ask).await {
-                Ok((password, screen, panel)) => {
-                    answer(Ok(Reply::Console { password }));
-                    if let Err(err) = pass_on(screen, panel).await {
-                        tracing::debug!(vmid = ask.vmid, %err, "a console ended");
+            Question::Metrics { span } => {
+                let Ok(_permit) = PERMITS.try_acquire() else {
+                    return answer(fail(ErrorCode::Agent, "too many questions at once"));
+                };
+                answer(metrics(pve, &ask, span).await);
+            }
+            Question::Compare(ref wanted) => {
+                let Ok(_permit) = PERMITS.try_acquire() else {
+                    return answer(fail(ErrorCode::Agent, "too many questions at once"));
+                };
+                answer(compare(pve, &ask.instance, ask.vmid, wanted).await);
+            }
+            Question::Machines => answer(all_machines(pve).await),
+            Question::Backups => answer(all_backups(pve).await),
+            Question::Console => {
+                let Some(_place) = Place::take(ask.vmid) else {
+                    return answer(fail(ErrorCode::Agent, "too many screens are open"));
+                };
+                match console(&config, pve, &ask).await {
+                    Ok((password, screen, panel)) => {
+                        answer(Ok(Reply::Console { password }));
+                        if let Err(err) = pass_on(screen, panel).await {
+                            tracing::debug!(vmid = ask.vmid, %err, "a console ended");
+                        }
+                    }
+                    Err(err) => {
+                        tracing::warn!(vmid = ask.vmid, %err, "cannot open a console");
+                        answer(Err(err));
                     }
                 }
-                Err(err) => {
-                    tracing::warn!(vmid = ask.vmid, %err, "cannot open a console");
-                    answer(Err(err));
-                }
-            },
+            }
         }
     });
 }
@@ -173,6 +222,7 @@ async fn pass_on(screen: Socket, panel: Socket) -> std::result::Result<(), Failu
     let (mut to_screen, mut from_screen) = screen.split();
     let (mut to_panel, mut from_panel) = panel.split();
     let mut ping = interval(PING_EVERY);
+    let mut last_heard = Instant::now();
     loop {
         tokio::select! {
             frame = from_screen.next() => match frame.transpose()? {
@@ -182,14 +232,20 @@ async fn pass_on(screen: Socket, panel: Socket) -> std::result::Result<(), Failu
                 Some(Message::Close(_)) | None => break,
                 Some(_) => {}
             },
-            frame = from_panel.next() => match frame.transpose()? {
-                Some(Message::Binary(data)) => {
-                    timeout(SEND_LIMIT, to_screen.send(Message::Binary(data))).await??;
+            frame = from_panel.next() => {
+                last_heard = Instant::now();
+                match frame.transpose()? {
+                    Some(Message::Binary(data)) => {
+                        timeout(SEND_LIMIT, to_screen.send(Message::Binary(data))).await??;
+                    }
+                    Some(Message::Close(_)) | None => break,
+                    Some(_) => {}
                 }
-                Some(Message::Close(_)) | None => break,
-                Some(_) => {}
-            },
+            }
             _ = ping.tick() => {
+                if last_heard.elapsed() > SILENCE_LIMIT {
+                    break;
+                }
                 timeout(SEND_LIMIT, to_panel.send(Message::Ping(Vec::new().into()))).await??;
             }
         }

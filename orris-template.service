@@ -1,0 +1,9 @@
+[Unit]
+Description=Make or delete the template the panel named for Orris
+After=network-online.target
+
+[Service]
+Type=oneshot
+# One that hangs would keep all later ones from starting.
+TimeoutStartSec=100min
+ExecStart=/bin/bash /usr/local/bin/Orris/install.sh template-requested

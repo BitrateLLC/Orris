@@ -9,6 +9,7 @@ const USAGE: &str = "Usage: orris [COMMAND] [-c FILE]
   (none)      Run the agent
   check       Look whether the agent can do its work with these settings
   upgrade     Install the latest release; takes the options of install.sh
+  template    Make or delete templates; see 'orris template --help'
   uninstall   Remove Orris with its settings, records and account
 
   -c, --config FILE   Settings (default: config.json next to the program)
@@ -43,7 +44,9 @@ async fn start(args: Vec<String>) -> Result<(), String> {
                 println!("{USAGE}");
                 return Ok(());
             }
-            "upgrade" | "uninstall" if file.is_none() && !only_check => return installer(&args),
+            "upgrade" | "uninstall" | "template" if file.is_none() && !only_check => {
+                return installer(&args);
+            }
             "check" => only_check = true,
             "-c" | "--config" => {
                 let path = rest.next().ok_or(format!("{arg} needs a file"))?;

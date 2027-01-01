@@ -9,7 +9,7 @@ use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
 use std::sync::{Mutex, MutexGuard, PoisonError};
 use std::time::{SystemTime, UNIX_EPOCH};
-use thorn_idc_protocol::{Job, JobState, Step};
+use thorn_idc_protocol::{ErrorCode, Job, JobError, JobState, Step};
 use tokio::sync::watch;
 
 /// How long an outcome the panel has stored is kept, should it send the job again.
@@ -27,11 +27,39 @@ struct Record {
     task: Option<String>,
     /// What the job needs to know if it has to go on after a restart.
     memo: Option<Value>,
+    /// Nobody wants it any more.
+    #[serde(default)]
+    cancelled: bool,
     acknowledged: bool,
     updated_at: u64,
     /// Counts up over all records; tells a connection what it has not sent yet.
     #[serde(skip)]
     version: u64,
+}
+
+impl Record {
+    /// For one that a newer version wrote, or that the disk lost. Nobody can tell how far the
+    /// job came, so it must not run again: it may delete something.
+    fn unreadable(id: &str) -> Self {
+        let error = JobError {
+            code: ErrorCode::Agent,
+            message: "the agent cannot read its record of this job; see how the machine is \
+                      before you try again"
+                .into(),
+        };
+        Self {
+            id: id.to_string(),
+            seq: 0,
+            job: None,
+            state: JobState::Failed { error },
+            task: None,
+            memo: None,
+            cancelled: false,
+            acknowledged: false,
+            updated_at: now(),
+            version: 1,
+        }
+    }
 }
 
 struct Records {
@@ -59,8 +87,16 @@ impl Journal {
             if path.extension().is_none_or(|e| e != "json") {
                 continue;
             }
-            let record: Record = serde_json::from_slice(&std::fs::read(&path)?)
-                .map_err(|e| io::Error::other(format!("{}: {e}", path.display())))?;
+            let record = match serde_json::from_slice(&std::fs::read(&path)?) {
+                Ok(record) => record,
+                Err(err) => {
+                    let id = path.file_stem().unwrap_or_default().to_string_lossy();
+                    let record = Record::unreadable(&id);
+                    set_aside(&path, &err)?;
+                    write_file(&path, &serde_json::to_vec(&record)?)?;
+                    record
+                }
+            };
             next_seq = next_seq.max(record.seq + 1);
             by_id.insert(
                 record.id.clone(),
@@ -94,9 +130,11 @@ impl Journal {
             job: Some(job.clone()),
             state: JobState::Running {
                 step: Step::Accepted,
+                percent: None,
             },
             task: None,
             memo: None,
+            cancelled: false,
             acknowledged: false,
             updated_at: now(),
             version: self.next_version(),
@@ -120,9 +158,33 @@ impl Journal {
     pub fn step(&self, id: &str, step: Step) {
         // Not worth writing down.
         if let Some(record) = self.lock().by_id.get_mut(id) {
-            record.state = JobState::Running { step };
+            let percent = None;
+            record.state = JobState::Running { step, percent };
             record.version = self.next_version();
         }
+    }
+
+    /// How far the step is that runs.
+    pub fn percent(&self, id: &str, now: u8) {
+        if let Some(record) = self.lock().by_id.get_mut(id)
+            && let JobState::Running { percent, .. } = &mut record.state
+            && *percent != Some(now)
+        {
+            *percent = Some(now);
+            record.version = self.next_version();
+        }
+    }
+
+    /// Notes that nobody wants a job any more. What is done by now stays done.
+    pub fn cancel(&self, id: &str) {
+        let open = |r: &Record| r.job.is_some() && !r.cancelled;
+        if self.lock().by_id.get(id).is_some_and(open) {
+            self.update(id, |r| r.cancelled = true);
+        }
+    }
+
+    pub fn is_cancelled(&self, id: &str) -> bool {
+        self.lock().by_id.get(id).is_some_and(|r| r.cancelled)
     }
 
     pub fn note_task(&self, id: &str, task: &str) {
@@ -218,6 +280,14 @@ impl Journal {
     }
 }
 
+/// Keeps a file that makes no sense for whoever wants to look, out of the way of the agent: it
+/// has to run, or nobody is suspended and no traffic counts.
+pub fn set_aside(path: &Path, why: &dyn std::fmt::Display) -> io::Result<()> {
+    let to = path.with_extension("bad");
+    tracing::error!(file = %path.display(), %why, "cannot read this; it is now {}", to.display());
+    std::fs::rename(path, to)
+}
+
 /// Replaces a file so that a crash leaves either the old or the new content.
 pub fn write_file(path: &Path, content: &[u8]) -> io::Result<()> {
     let next = path.with_extension("tmp");
@@ -236,8 +306,41 @@ pub fn write_file(path: &Path, content: &[u8]) -> io::Result<()> {
     Ok(())
 }
 
-fn now() -> u64 {
+pub fn now() -> u64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map_or(0, |d| d.as_secs())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_record_that_makes_no_sense_stops_nothing_and_runs_nothing() {
+        let dir = std::env::temp_dir().join(format!("orris-journal-{}", std::process::id()));
+        std::fs::create_dir_all(dir.join("jobs")).unwrap();
+        let file = dir.join("jobs/j1.json");
+        std::fs::write(
+            &file,
+            r#"{"id":"j1","job":{"action":{"kind":"from_later"}}}"#,
+        )
+        .unwrap();
+        // The second time it finds what it made of it.
+        for _ in 0..2 {
+            let journal = Journal::open(&dir).unwrap();
+            assert!(journal.unfinished().is_empty());
+            let job = serde_json::json!({ "id": "j1", "instance": "i1", "vmid": 1001,
+                "action": { "kind": "destroy" } });
+            assert!(
+                !journal
+                    .accept(&serde_json::from_value(job).unwrap())
+                    .unwrap()
+            );
+            let (news, _) = journal.since(0);
+            assert!(matches!(&news[..], [(id, JobState::Failed { .. })] if id == "j1"));
+        }
+        assert!(dir.join("jobs/j1.bad").exists());
+        std::fs::remove_dir_all(dir).unwrap();
+    }
 }

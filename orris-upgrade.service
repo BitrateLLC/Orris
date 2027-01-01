@@ -4,4 +4,6 @@ After=network-online.target
 
 [Service]
 Type=oneshot
+# One that hangs would keep all later ones from starting.
+TimeoutStartSec=1h
 ExecStart=/bin/bash /usr/local/bin/Orris/install.sh upgrade-requested
