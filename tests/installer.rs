@@ -303,6 +303,88 @@ fn high_availability_takes_one_right_more() {
     assert!(!node.read("config.json").contains("pve_ha"));
 }
 
+/// The online command runs the newest script, but installs the release that is out.
+#[test]
+fn an_older_release_can_be_installed_too() {
+    let node = Node::new("older");
+    node.write(
+        "bin/systemctl",
+        "#!/usr/bin/env bash\necho \"systemctl $*\" >> log\n",
+    );
+    let script = concat!(env!("CARGO_MANIFEST_DIR"), "/install.sh");
+    let run = |package: &str, options: &str| {
+        let run = format!(
+            r#"export PATH="$PWD/bin:$PATH"
+            chmod +x bin/*; mkdir -p units; rm -f log
+            source <(sed '$d' '{script}')
+            CONFIG="$PWD/config.json" UNITS="$PWD/units" OLD_ENV=/nowhere
+            parse upgrade {options}
+            TMP="$(mktemp -d)"
+            mkdir "${{TMP}}/release"
+            {package}
+            stage_settings
+            settings_fit
+            install_units
+            start_units"#
+        );
+        bash(&node.0, &run)
+    };
+    let units = || {
+        let list = std::fs::read_dir(node.0.join("units")).unwrap();
+        let mut list: Vec<String> = list
+            .map(|f| f.unwrap().file_name().into_string().unwrap())
+            .collect();
+        list.sort_unstable();
+        list
+    };
+    let now = r#"touch "${TMP}/release"/orris{.service,-{upgrade,template}.{service,path}}
+        echo 'pve_pool pve_ha' > "${TMP}/release/install.sh""#;
+    let older = r#"touch "${TMP}/release"/orris{.service,-upgrade.{service,path}}
+        echo nothing > "${TMP}/release/install.sh""#;
+
+    let (ok, text) = run(now, "--ha");
+    assert!(ok, "{text}");
+    assert_eq!(units().len(), 5);
+    assert!(
+        node.read("log")
+            .contains("restart orris-upgrade.path orris-template.path orris\n")
+    );
+
+    // What only the newer one has goes, and nothing asks systemd for it.
+    let (ok, text) = run(older, "");
+    assert!(ok, "{text}");
+    assert_eq!(
+        units(),
+        [
+            "orris-upgrade.path",
+            "orris-upgrade.service",
+            "orris.service"
+        ]
+    );
+    let log = node.read("log");
+    assert!(
+        log.contains("disable --quiet orris-template.path\n"),
+        "{log}"
+    );
+    assert!(log.contains("restart orris-upgrade.path orris\n"), "{log}");
+
+    // It would not start with these, so it is not even installed.
+    for (options, name) in [("--ha", "--ha"), ("--pool thorn", "--pool")] {
+        let (ok, text) = run(older, options);
+        assert!(
+            !ok && text.contains(&format!("too old for {name};")),
+            "{text}"
+        );
+        assert!(!node.0.join("log").exists());
+    }
+    // Nor if it was set before.
+    let with = node.read("config.json").replace('{', r#"{"pve_ha":true,"#);
+    node.write("config.json", &with);
+    assert!(!run(older, "").0);
+    let (ok, text) = run(older, "--no-ha");
+    assert!(ok, "{text}");
+}
+
 /// Stands in for the command that makes machines: a file for each, as there.
 const QM: &str = r#"#!/usr/bin/env bash
 echo "qm $*" >> log

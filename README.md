@@ -31,7 +31,7 @@ state/         任务记录和流量累计，删掉后流量从零开始算
 orris upgrade
 ```
 
-从 0.1.0 升上来要手动运行一次下面这条，配置、记录和流量会自动搬到新目录：
+从 0.1.0 升上来要手动运行一次下面这条，配置、记录和流量会自动搬到新目录。从 0.1.1 升上来可以在面板上点「升级」；在节点上升级时也用这条，不要用 `orris upgrade`，否则面板里做不了模板：
 
 ```bash
 curl -fsSL https://raw.githubusercontent.com/BitrateLLC/Orris/main/install.sh | bash -s -- upgrade

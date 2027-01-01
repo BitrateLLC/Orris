@@ -235,6 +235,44 @@ get_release() {
   [[ -f "${TMP}/release/orris" && -f "${TMP}/release/orris.service" && -f "${TMP}/release/install.sh" ]] || die "${ARCHIVE} is not a release of Orris"
 }
 
+# An older release does not start with settings it does not know, so nothing may change yet.
+settings_fit() {
+  local key
+  for key in pve_pool pve_ha; do
+    [[ -z "$(setting "${key}")" ]] || grep -qw -- "${key}" "${TMP}/release/install.sh" \
+      || die "this release of Orris is too old for --${key#pve_}; take a newer one, or --no-${key#pve_}"
+  done
+}
+
+# The ones of templates are only in releases after 0.1.1.
+install_units() {
+  local unit
+  for unit in orris.service orris-{upgrade,template}.{service,path}; do
+    if [[ "${unit}" == orris-template.* && ! -f "${TMP}/release/${unit}" ]]; then
+      remove_unit "${unit}"
+    else
+      install -m 644 "${TMP}/release/${unit}" "${UNITS}/${unit}"
+    fi
+  done
+}
+
+start_units() {
+  local paths=(orris-upgrade.path)
+  [[ ! -f "${UNITS}/orris-template.path" ]] || paths+=(orris-template.path)
+  systemctl daemon-reload
+  systemctl enable --quiet orris "${paths[@]}"
+  systemctl restart "${paths[@]}" orris
+}
+
+remove_unit() {
+  # One at a time: systemd does nothing at all if one of them is not there.
+  systemctl stop "$1" 2>/dev/null || true
+  systemctl disable --quiet "$1" 2>/dev/null || true
+  systemctl reset-failed "$1" 2>/dev/null || true
+  # With what 'systemctl edit' made.
+  rm -rf "${UNITS:?}/$1" "${UNITS:?}/$1.d"
+}
+
 token_name() { printf 'agent-%s' "$(uname -n | cut -d. -f1)"; }
 
 make_role() {
@@ -372,13 +410,14 @@ prepare_state() {
 }
 
 install_orris() {
-  local major token unit ours=""
+  local major token ours=""
   command -v pveversion >/dev/null && command -v pveum >/dev/null || die "this is not a Proxmox VE node"
   major="$(pveversion | sed -n 's|^pve-manager/\([0-9]*\).*|\1|p')"
   [[ -n "${major}" ]] && (( major >= 8 )) || die "Orris needs Proxmox VE 8 or later"
   TMP="$(mktemp -d)"
   stage_settings
   get_release
+  settings_fit
   token="$(setting pve_token)"
   # Someone may have made an account by hand; that one is theirs.
   if [[ -z "${token}" || "${token}" == "${PVE_USER}!"* ]]; then ours=1; fi
@@ -404,15 +443,11 @@ install_orris() {
   install -m 755 "${TMP}/release/install.sh" "${DIR}/install.sh"
   [[ ! -f "${CA}" ]] || install -m 644 "${CA}" "${DIR}/pve-ca.pem"
   ln -sfn "${BIN}" "${LINK}"
-  for unit in orris.service orris-{upgrade,template}.{service,path}; do
-    install -m 644 "${TMP}/release/${unit}" "${UNITS}/${unit}"
-  done
+  install_units
 
   [[ -z "${ours}" ]] || drop_rights
   "${BIN}" check || say "See to what is listed above; 'systemctl restart orris' afterwards"
-  systemctl daemon-reload
-  systemctl enable --quiet orris orris-upgrade.path orris-template.path
-  systemctl restart orris-upgrade.path orris-template.path orris
+  start_units
   PAUSED=""
   sleep 2
   if ! systemctl is-active --quiet orris; then
@@ -653,13 +688,8 @@ remove_pve_account() {
 
 uninstall_orris() {
   local unit
-  # One at a time: systemd does nothing at all if one of them is not there.
   for unit in orris-{upgrade,template}.{path,service} orris.service; do
-    systemctl stop "${unit}" 2>/dev/null || true
-    systemctl disable --quiet "${unit}" 2>/dev/null || true
-    systemctl reset-failed "${unit}" 2>/dev/null || true
-    # With what 'systemctl edit' made.
-    rm -rf "${UNITS:?}/${unit}" "${UNITS:?}/${unit}.d"
+    remove_unit "${unit}"
   done
   systemctl daemon-reload
   remove_pve_account || say "Remove the user ${PVE_USER} and the role ${ROLE} in Proxmox VE by hand"
